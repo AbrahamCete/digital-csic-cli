@@ -10,13 +10,15 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 )
 
 const (
 	defaultHTTPTimeout = 25 * time.Second
-	defaultRetryDelay  = 500 * time.Millisecond
+	defaultMinInterval = 3 * time.Second // digital.csic.es robots.txt Crawl-delay: 3
+	defaultRetryDelay  = 3 * time.Second
 	maxRetryAfterSecs  = 5
 	maxRetryAfterDelay = time.Duration(maxRetryAfterSecs) * time.Second
 	maxRedirects       = 4
@@ -56,11 +58,21 @@ func WithHTTPClient(hc *http.Client) ClientOption {
 	}
 }
 
-// WithRetryDelay overrides transient retry backoff (0 disables sleep in tests).
+// WithRetryDelay overrides transient retry backoff (0 disables extra retry delay in tests).
 func WithRetryDelay(d time.Duration) ClientOption {
 	return func(c *Client) {
 		if d >= 0 {
 			c.retryDelay = d
+		}
+	}
+}
+
+// WithMinInterval overrides the shared per-origin minimum interval between outbound HTTP attempts.
+// Defaults to 3s per digital.csic.es robots.txt Crawl-delay: 3. Set to 0 only in offline unit tests.
+func WithMinInterval(d time.Duration) ClientOption {
+	return func(c *Client) {
+		if d >= 0 {
+			c.minInterval = d
 		}
 	}
 }
@@ -72,6 +84,106 @@ func WithNowFunc(fn func() time.Time) ClientOption {
 			c.nowFunc = fn
 		}
 	}
+}
+
+// WithSleepFunc overrides context-aware sleeping for deterministic pacing tests.
+func WithSleepFunc(fn func(context.Context, time.Duration) error) ClientOption {
+	return func(c *Client) {
+		if fn != nil {
+			c.sleepFunc = fn
+		}
+	}
+}
+
+func defaultSleepCtx(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+type originSlot struct {
+	turn        chan struct{}
+	lastAttempt time.Time
+}
+
+type originPacer struct {
+	mu          sync.Mutex
+	origins     map[string]*originSlot
+	minInterval time.Duration
+	nowFunc     func() time.Time
+	sleepFunc   func(context.Context, time.Duration) error
+}
+
+func newOriginPacer(minInterval time.Duration, nowFunc func() time.Time, sleepFunc func(context.Context, time.Duration) error) *originPacer {
+	return &originPacer{
+		origins:     make(map[string]*originSlot),
+		minInterval: minInterval,
+		nowFunc:     nowFunc,
+		sleepFunc:   sleepFunc,
+	}
+}
+
+func (p *originPacer) slotFor(key string) *originSlot {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	s, ok := p.origins[key]
+	if !ok {
+		s = &originSlot{turn: make(chan struct{}, 1)}
+		p.origins[key] = s
+	}
+	return s
+}
+
+// wait gates the next outbound attempt to originKey so that consecutive attempts are
+// separated by at least p.minInterval and not before notBefore (if non-zero).
+// If checkBudget is true and ctx's deadline cannot accommodate the required wait, it
+// returns context.DeadlineExceeded immediately without waiting or consuming a slot.
+func (p *originPacer) wait(ctx context.Context, originKey string, notBefore time.Time) error {
+	if p.minInterval <= 0 && notBefore.IsZero() {
+		return ctx.Err()
+	}
+	slot := p.slotFor(originKey)
+	select {
+	case slot.turn <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	defer func() { <-slot.turn }()
+
+	now := p.nowFunc()
+	var target time.Time
+	if !slot.lastAttempt.IsZero() && p.minInterval > 0 {
+		target = slot.lastAttempt.Add(p.minInterval)
+	}
+	if !notBefore.IsZero() && notBefore.After(target) {
+		target = notBefore
+	}
+	if !target.IsZero() && now.Before(target) {
+		wait := target.Sub(now)
+		if dl, ok := ctx.Deadline(); ok && time.Until(dl) <= wait {
+			return context.DeadlineExceeded
+		}
+		if err := p.sleepFunc(ctx, wait); err != nil {
+			return err
+		}
+	}
+	slot.lastAttempt = p.nowFunc()
+	return nil
+}
+
+func originKeyFromURL(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Hostname()) + ":" + canonicalPort(u)
 }
 
 func equalFoldASCII(a, b string) bool {
@@ -94,13 +206,20 @@ func equalFoldASCII(a, b string) bool {
 }
 
 // ValidateLoopbackBaseURL strictly validates and canonicalizes a DIGITAL_CSIC_BASE_URL override
-// for local testing only. Rejects empty/whitespace, non-loopback hosts, Unicode lookalikes,
-// unbracketed IPv6 authorities, userinfo, queries, fragments, IPv6 zone IDs, and empty ports,
-// and lowercases scheme and host so mixed-case LOCALHOST never bypasses proxy/dialer policy.
+// for local testing only. Accepts only localhost, 127.0.0.1, or [::1], rejecting empty/whitespace,
+// invalid UTF-8, non-loopback or unlisted loopback hosts, Unicode lookalikes, unbracketed IPv6
+// authorities, userinfo, queries, fragments, IPv6 zone IDs, and empty ports, and lowercases
+// scheme and host so mixed-case LOCALHOST never bypasses proxy/dialer policy.
 func ValidateLoopbackBaseURL(raw string) (string, error) {
+	if !utf8.ValidString(raw) {
+		return "", &ValidationError{Message: "DIGITAL_CSIC_BASE_URL must be valid UTF-8"}
+	}
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return "", &ValidationError{Message: "DIGITAL_CSIC_BASE_URL must not be empty"}
+	}
+	if HasControlChars(trimmed) {
+		return "", &ValidationError{Message: "DIGITAL_CSIC_BASE_URL must not contain control characters"}
 	}
 	if strings.Contains(trimmed, "#") {
 		return "", &ValidationError{Message: "DIGITAL_CSIC_BASE_URL must not contain a fragment"}
@@ -139,7 +258,7 @@ func ValidateLoopbackBaseURL(raw string) (string, error) {
 			return "", &ValidationError{Message: "DIGITAL_CSIC_BASE_URL has an invalid port"}
 		}
 	}
-	if !isLoopbackHost(host) {
+	if !isAllowedLoopbackHost(host) {
 		return "", &ValidationError{Message: "DIGITAL_CSIC_BASE_URL is restricted to loopback hosts (localhost, 127.0.0.1, ::1)"}
 	}
 	u.Scheme = scheme
@@ -154,15 +273,12 @@ func ValidateLoopbackBaseURL(raw string) (string, error) {
 	return strings.TrimRight(u.String(), "/"), nil
 }
 
-func isLoopbackHost(host string) bool {
+// isAllowedLoopbackHost enforces the exact documented loopback host list: localhost, 127.0.0.1, or ::1.
+func isAllowedLoopbackHost(host string) bool {
 	if equalFoldASCII(host, "localhost") {
 		return true
 	}
-	if strings.Contains(host, "%") {
-		return false
-	}
-	ip := net.ParseIP(host)
-	return ip != nil && ip.IsLoopback()
+	return host == "127.0.0.1" || host == "::1"
 }
 
 // Client is a hardened read-only HTTP GET client for Digital.CSIC public XML protocols.
@@ -170,22 +286,29 @@ type Client struct {
 	baseURL      string
 	loopbackOnly bool
 	httpClient   *http.Client
+	minInterval  time.Duration
 	retryDelay   time.Duration
 	nowFunc      func() time.Time
+	sleepFunc    func(context.Context, time.Duration) error
+	pacer        *originPacer
 }
 
-// NewClient constructs a hardened read-only Digital.CSIC client.
+// NewClient constructs a hardened read-only Digital.CSIC client with shared >= 3s per-origin crawl pacing.
 func NewClient(opts ...ClientOption) *Client {
 	c := &Client{
-		baseURL:    DefaultBaseURL,
-		retryDelay: defaultRetryDelay,
-		nowFunc:    time.Now,
+		baseURL:     DefaultBaseURL,
+		minInterval: defaultMinInterval,
+		retryDelay:  defaultRetryDelay,
+		nowFunc:     time.Now,
+		sleepFunc:   defaultSleepCtx,
 	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(c)
 		}
 	}
+	c.pacer = newOriginPacer(c.minInterval, c.nowFunc, c.sleepFunc)
+	redirectChecker := makeRedirectChecker(c.baseURL, c.pacer)
 	if c.httpClient == nil {
 		tr := http.DefaultTransport.(*http.Transport).Clone()
 		if c.loopbackOnly {
@@ -194,11 +317,11 @@ func NewClient(opts ...ClientOption) *Client {
 		}
 		c.httpClient = &http.Client{
 			Transport:     tr,
-			CheckRedirect: makeRedirectChecker(c.baseURL),
+			CheckRedirect: redirectChecker,
 		}
 	} else {
 		cloned := *c.httpClient
-		cloned.CheckRedirect = makeRedirectChecker(c.baseURL)
+		cloned.CheckRedirect = redirectChecker
 		if c.loopbackOnly {
 			if tr, ok := cloned.Transport.(*http.Transport); ok && tr != nil {
 				trCopy := tr.Clone()
@@ -222,7 +345,7 @@ func makeLoopbackDialContext() func(ctx context.Context, network, addr string) (
 		if err != nil {
 			return nil, &nonRetryableError{err: &UpstreamError{Message: "loopback override blocked invalid dial address"}}
 		}
-		if !isLoopbackHost(host) {
+		if !isAllowedLoopbackHost(host) {
 			return nil, &nonRetryableError{err: &UpstreamError{Message: "loopback override blocked non-loopback dial target"}}
 		}
 		if ip := net.ParseIP(host); ip != nil {
@@ -265,9 +388,11 @@ func canonicalPort(u *url.URL) string {
 	return "80"
 }
 
-// makeRedirectChecker enforces strict 3-tuple RFC 6454 origin parity (scheme, host, port)
+// makeRedirectChecker enforces strict 3-tuple RFC 6454 origin parity (scheme, host, port),
+// canonical same-route path parity (blocking redirects to disallowed or foreign paths including
+// dot-segment and percent-encoded variants), and per-origin crawl pacing on permitted hops,
 // without leaking raw redirect destination URLs in error messages.
-func makeRedirectChecker(baseRaw string) func(req *http.Request, via []*http.Request) error {
+func makeRedirectChecker(baseRaw string, pacer *originPacer) func(req *http.Request, via []*http.Request) error {
 	baseU, _ := url.Parse(baseRaw)
 	return func(req *http.Request, via []*http.Request) error {
 		if len(via) > maxRedirects {
@@ -277,7 +402,7 @@ func makeRedirectChecker(baseRaw string) func(req *http.Request, via []*http.Req
 		if orig == nil && len(via) > 0 {
 			orig = via[0].URL
 		}
-		if orig == nil || req.URL == nil {
+		if orig == nil || req.URL == nil || len(via) == 0 || via[0].URL == nil {
 			return &nonRetryableError{err: &UpstreamError{Message: "upstream redirect target could not be verified"}}
 		}
 		if !equalFoldASCII(orig.Scheme, req.URL.Scheme) {
@@ -289,17 +414,43 @@ func makeRedirectChecker(baseRaw string) func(req *http.Request, via []*http.Req
 		if req.URL.User != nil {
 			return &nonRetryableError{err: &UpstreamError{Message: "upstream redirect contained credentials (blocked)"}}
 		}
+		// Enforce exact canonical service route parity: disallow cross-path redirects (e.g. /discover, /rest, /server/api).
+		origPath := via[0].URL.EscapedPath()
+		targetEscaped := req.URL.EscapedPath()
+		if req.URL.RawPath != "" ||
+			strings.ContainsAny(targetEscaped, "\\") ||
+			strings.Contains(strings.ToLower(targetEscaped), "%2f") ||
+			strings.Contains(strings.ToLower(targetEscaped), "%5c") ||
+			strings.Contains(targetEscaped, "..") ||
+			targetEscaped != origPath {
+			return &nonRetryableError{err: &UpstreamError{Message: "upstream attempted redirect outside permitted service path (blocked)"}}
+		}
+		// Pace permitted same-route redirect hops via the shared per-origin pacer.
+		if pacer != nil {
+			if err := pacer.wait(req.Context(), originKeyFromURL(req.URL), time.Time{}); err != nil {
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					return &nonRetryableError{err: err}
+				}
+				return &nonRetryableError{err: &UpstreamError{Message: "redirect pacing interrupted"}}
+			}
+		}
 		return nil
 	}
 }
 
 // Search queries Digital.CSIC's OpenSearch Atom endpoint (single HTTP GET, no auto-pagination).
-// Compensates for Digital.CSIC's verified rpp-1 quirk by requesting rpp = limit + 1 (capped at 100)
-// while trimming to limit if upstream returns more and reporting all counts transparently.
+// Maps logical start=1 to wire start=0 so the first match is never dropped, forwards start > 1
+// directly without blind subtraction, requests rpp = min(limit+1, 100), trims to limit if
+// upstream returns more, and reports logical/wire offsets and upstream/returned counts separately.
 func (c *Client) Search(ctx context.Context, opts SearchOptions) (*SearchResult, error) {
 	opts, err := ValidateSearchOptions(opts)
 	if err != nil {
 		return nil, err
+	}
+
+	wireStart := 0
+	if opts.Start > 1 {
+		wireStart = opts.Start
 	}
 
 	reqRPP := opts.Limit + 1
@@ -309,7 +460,7 @@ func (c *Client) Search(ctx context.Context, opts SearchOptions) (*SearchResult,
 
 	q := url.Values{}
 	q.Set("query", opts.Query)
-	q.Set("start", strconv.Itoa(opts.Start))
+	q.Set("start", strconv.Itoa(wireStart))
 	q.Set("rpp", strconv.Itoa(reqRPP))
 	q.Set("format", "atom")
 
@@ -320,24 +471,26 @@ func (c *Client) Search(ctx context.Context, opts SearchOptions) (*SearchResult,
 	}
 	fetchedAt := c.nowFunc().UTC()
 
-	parsed, err := ParseOpenSearchAtom(body)
+	parsed, err := ParseOpenSearchAtomContext(ctx, body)
 	if err != nil {
 		return nil, err
 	}
 
+	upstreamCount := len(parsed.Entries)
 	entries := parsed.Entries
+	warnings := append([]string(nil), parsed.Warnings...)
+
 	if len(entries) > opts.Limit {
 		entries = entries[:opts.Limit]
-	}
-
-	warnings := append([]string(nil), parsed.Warnings...)
-	if opts.Limit == 100 && len(entries) == 99 && parsed.TotalResults != nil && *parsed.TotalResults >= opts.Start+99 {
-		warnings = append(warnings, "Digital.CSIC OpenSearch returns at most rpp-1 entries (99 when rpp=100); request a second page with --start to retrieve subsequent items")
+		warnings = append(warnings, fmt.Sprintf("trimmed OpenSearch page from %d upstream entry(s) to requested limit %d", upstreamCount, opts.Limit))
+	} else if len(entries) < opts.Limit && parsed.TotalResults != nil && *parsed.TotalResults > opts.Start-1+len(entries) {
+		warnings = append(warnings, fmt.Sprintf("Digital.CSIC OpenSearch returned a short page (%d entry(s) for requested limit %d with total_results=%d); request a subsequent page explicitly with --start if needed", len(entries), opts.Limit, *parsed.TotalResults))
 	}
 
 	return &SearchResult{
 		Query:          opts.Query,
 		Start:          opts.Start,
+		WireStart:      wireStart,
 		RequestedLimit: opts.Limit,
 		RequestedRPP:   reqRPP,
 		RetrievedAt:    fetchedAt.Format(time.RFC3339),
@@ -345,6 +498,7 @@ func (c *Client) Search(ctx context.Context, opts SearchOptions) (*SearchResult,
 		TotalResults:   parsed.TotalResults,
 		ItemsPerPage:   parsed.ItemsPerPage,
 		StartIndex:     parsed.StartIndex,
+		UpstreamCount:  upstreamCount,
 		Returned:       len(entries),
 		Entries:        entries,
 		Notes:          []string{OpenSearchQuirkNote},
@@ -372,7 +526,7 @@ func (c *Client) Record(ctx context.Context, opts RecordOptions) (*RecordResult,
 	}
 	fetchedAt := c.nowFunc().UTC()
 
-	rec, respDate, warns, err := ParseOAIGetRecord(body, opts.MetadataPrefix)
+	rec, respDate, warns, err := ParseOAIGetRecordContext(ctx, body, oaiID, opts.MetadataPrefix)
 	if err != nil {
 		return nil, err
 	}
@@ -400,14 +554,19 @@ func (c *Client) Recent(ctx context.Context, opts RecentOptions) (*RecentResult,
 	}
 	fetchedAt := c.nowFunc().UTC()
 
-	parsed, err := ParseSiteRSS(body)
+	parsed, err := ParseSiteRSSContext(ctx, body)
 	if err != nil {
 		return nil, err
 	}
 
 	matched := make([]RecentItem, 0, len(parsed.Items))
 	foldedSearch := FoldLatinSearch(opts.Search)
-	for _, item := range parsed.Items {
+	for i, item := range parsed.Items {
+		if i&31 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		if foldedSearch != "" && !recentItemMatches(item, foldedSearch) {
 			continue
 		}
@@ -470,14 +629,19 @@ func (c *Client) Sets(ctx context.Context, opts SetsOptions) (*SetsResult, error
 	}
 	fetchedAt := c.nowFunc().UTC()
 
-	parsed, err := ParseOAIListSets(body)
+	parsed, err := ParseOAIListSetsContext(ctx, body)
 	if err != nil {
 		return nil, err
 	}
 
 	filtered := make([]Set, 0, len(parsed.Sets))
 	foldedSearch := FoldLatinSearch(opts.Search)
-	for _, s := range parsed.Sets {
+	for i, s := range parsed.Sets {
+		if i&31 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
 		if foldedSearch != "" {
 			if !strings.Contains(FoldLatinSearch(s.SetName), foldedSearch) && !strings.Contains(FoldLatinSearch(s.SetSpec), foldedSearch) {
 				continue
@@ -497,6 +661,8 @@ func (c *Client) Sets(ctx context.Context, opts SetsOptions) (*SetsResult, error
 		Search:              opts.Search,
 		CompleteListSize:    parsed.CompleteListSize,
 		Cursor:              parsed.Cursor,
+		ReceivedInPage:      parsed.ReceivedInPage,
+		SkippedInvalid:      parsed.SkippedInvalid,
 		TotalInPage:         len(parsed.Sets),
 		Count:               len(filtered),
 		Sets:                filtered,
@@ -508,7 +674,7 @@ func (c *Client) Sets(ctx context.Context, opts SetsOptions) (*SetsResult, error
 }
 
 // Harvest retrieves a single bounded page of records via OAI-PMH ListRecords.
-// Never auto-paginates so robots.txt Crawl-delay: 3 is always respected.
+// Never auto-paginates and gates outbound calls on the shared per-origin crawl pacer.
 func (c *Client) Harvest(ctx context.Context, opts HarvestOptions) (*HarvestResult, error) {
 	opts, err := ValidateHarvestOptions(opts)
 	if err != nil {
@@ -539,7 +705,7 @@ func (c *Client) Harvest(ctx context.Context, opts HarvestOptions) (*HarvestResu
 	}
 	fetchedAt := c.nowFunc().UTC()
 
-	parsed, err := ParseOAIListRecords(body, opts.MetadataPrefix)
+	parsed, err := ParseOAIListRecordsContext(ctx, body, opts.MetadataPrefix)
 	if err != nil {
 		return nil, err
 	}
@@ -553,15 +719,22 @@ func (c *Client) Harvest(ctx context.Context, opts HarvestOptions) (*HarvestResu
 		}
 	}
 
+	effectivePrefix := opts.MetadataPrefix
+	if effectivePrefix == "" {
+		effectivePrefix = parsed.InferredPrefix
+	}
+
 	return &HarvestResult{
 		RetrievedAt:         fetchedAt.Format(time.RFC3339),
 		ResponseDate:        parsed.ResponseDate,
-		MetadataPrefix:      opts.MetadataPrefix,
+		MetadataPrefix:      effectivePrefix,
 		Set:                 opts.Set,
 		From:                opts.From,
 		Until:               opts.Until,
 		CompleteListSize:    parsed.CompleteListSize,
 		Cursor:              parsed.Cursor,
+		ReceivedInPage:      parsed.ReceivedInPage,
+		SkippedMalformed:    parsed.SkippedMalformed,
 		TotalInPage:         len(parsed.Records),
 		Count:               len(records),
 		Records:             records,
@@ -581,7 +754,7 @@ func (c *Client) Identify(ctx context.Context) (*IdentifyResult, error) {
 	}
 	fetchedAt := c.nowFunc().UTC()
 
-	res, err := ParseOAIIdentify(body)
+	res, err := ParseOAIIdentifyContext(ctx, body)
 	if err != nil {
 		return nil, err
 	}
@@ -596,11 +769,32 @@ func (c *Client) getBytes(ctx context.Context, endpoint, accept, routeLabel stri
 		defer cancel()
 	}
 
-	var lastErr error
+	parsedURL, err := url.Parse(endpoint)
+	if err != nil {
+		return nil, &UpstreamError{Message: fmt.Sprintf("failed to parse endpoint for %s", routeLabel)}
+	}
+	originKey := originKeyFromURL(parsedURL)
+
+	var (
+		lastErr   error
+		notBefore time.Time
+	)
 	for attempt := 0; attempt < 2; attempt++ {
 		if err := ctx.Err(); err != nil {
+			if attempt > 0 && lastErr != nil && errors.Is(err, context.DeadlineExceeded) {
+				return nil, lastErr
+			}
 			return nil, err
 		}
+		if err := c.pacer.wait(ctx, originKey, notBefore); err != nil {
+			// On retry (attempt > 0), if the remaining deadline cannot accommodate crawl delay/Retry-After,
+			// skip the retry and return the original failure cleanly.
+			if attempt > 0 && lastErr != nil && errors.Is(err, context.DeadlineExceeded) {
+				return nil, lastErr
+			}
+			return nil, err
+		}
+
 		body, retryWait, err := c.doSingleGET(ctx, endpoint, accept, routeLabel)
 		if err == nil {
 			return body, nil
@@ -615,24 +809,21 @@ func (c *Client) getBytes(ctx context.Context, endpoint, accept, routeLabel stri
 			return nil, ctx.Err()
 		}
 		if attempt == 0 {
-			wait := retryWait
-			if wait < 0 {
+			if retryWait < 0 {
 				return nil, err
 			}
-			if wait == 0 {
-				wait = c.retryDelay
+			delay := retryWait
+			if delay == 0 {
+				delay = c.retryDelay
 			}
-			if wait > 0 {
-				if dl, ok := ctx.Deadline(); ok && time.Until(dl) <= wait {
+			if c.minInterval > delay {
+				delay = c.minInterval
+			}
+			if delay > 0 {
+				if dl, ok := ctx.Deadline(); ok && time.Until(dl) <= delay {
 					return nil, err
 				}
-				timer := time.NewTimer(wait)
-				select {
-				case <-timer.C:
-				case <-ctx.Done():
-					timer.Stop()
-					return nil, ctx.Err()
-				}
+				notBefore = c.nowFunc().Add(delay)
 			}
 		}
 	}
@@ -661,7 +852,7 @@ func (c *Client) doSingleGET(ctx context.Context, endpoint, accept, routeLabel s
 		}
 		var netErr net.Error
 		if errors.As(err, &netErr) && netErr.Timeout() {
-			return nil, 0, context.DeadlineExceeded
+			return nil, 0, fmt.Errorf("upstream transport timeout on %s: %w", routeLabel, context.DeadlineExceeded)
 		}
 		return nil, 0, &UpstreamError{Message: fmt.Sprintf("network error fetching %s", routeLabel)}
 	}
@@ -669,7 +860,7 @@ func (c *Client) doSingleGET(ctx context.Context, endpoint, accept, routeLabel s
 
 	// Classify 403/429 immediately at headers without reading body or retrying.
 	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
-		ra := normalizeRetryAfterHeader(resp.Header.Get("Retry-After"))
+		ra := normalizeRetryAfterValues(resp.Header.Values("Retry-After"))
 		return nil, -1, &nonRetryableError{err: &UpstreamError{
 			StatusCode: resp.StatusCode,
 			Blocked:    true,
@@ -678,10 +869,11 @@ func (c *Client) doSingleGET(ctx context.Context, endpoint, accept, routeLabel s
 		}}
 	}
 
+	// Only HTTP 503 (with valid bounded Retry-After or absent Retry-After) is retry-eligible among HTTP errors.
 	if resp.StatusCode == http.StatusServiceUnavailable {
-		rawRA := strings.TrimSpace(resp.Header.Get("Retry-After"))
-		normRA := normalizeRetryAfterHeader(rawRA)
-		wait, ok := parseBoundedRetryAfter(rawRA, c.nowFunc())
+		vals := resp.Header.Values("Retry-After")
+		normRA := normalizeRetryAfterValues(vals)
+		wait, ok := parseBoundedRetryAfterValues(vals, c.nowFunc())
 		if !ok {
 			return nil, -1, &nonRetryableError{err: &UpstreamError{
 				StatusCode: resp.StatusCode,
@@ -693,13 +885,6 @@ func (c *Client) doSingleGET(ctx context.Context, endpoint, accept, routeLabel s
 			StatusCode: resp.StatusCode,
 			RetryAfter: normRA,
 			Message:    fmt.Sprintf("Digital.CSIC service unavailable on %s (HTTP 503)", routeLabel),
-		}
-	}
-
-	if resp.StatusCode == http.StatusInternalServerError || resp.StatusCode == http.StatusBadGateway || resp.StatusCode == http.StatusGatewayTimeout {
-		return nil, 0, &UpstreamError{
-			StatusCode: resp.StatusCode,
-			Message:    fmt.Sprintf("Digital.CSIC upstream server error on %s (HTTP %d)", routeLabel, resp.StatusCode),
 		}
 	}
 
@@ -738,6 +923,25 @@ func isMalformedRedirectError(err error) bool {
 	return false
 }
 
+func normalizeRetryAfterValues(vals []string) string {
+	if len(vals) == 0 {
+		return ""
+	}
+	var canonical string
+	for _, raw := range vals {
+		norm := normalizeRetryAfterHeader(raw)
+		if norm == "" {
+			return ""
+		}
+		if canonical == "" {
+			canonical = norm
+		} else if canonical != norm {
+			return ""
+		}
+	}
+	return canonical
+}
+
 func normalizeRetryAfterHeader(raw string) string {
 	val := strings.TrimSpace(raw)
 	if val == "" || len(val) > 64 {
@@ -764,6 +968,42 @@ func normalizeRetryAfterHeader(raw string) string {
 		return t.UTC().Format(http.TimeFormat)
 	}
 	return ""
+}
+
+// parseBoundedRetryAfterValues parses all Retry-After header lines, rejecting blank, malformed,
+// out-of-bounds (> 5s), or conflicting repeated headers so ambiguous advice never triggers a retry.
+func parseBoundedRetryAfterValues(vals []string, now time.Time) (time.Duration, bool) {
+	if len(vals) == 0 {
+		return 0, true
+	}
+	var (
+		resolved time.Duration
+		canon    string
+		hasVal   bool
+	)
+	for _, raw := range vals {
+		v := strings.TrimSpace(raw)
+		if v == "" {
+			return -1, false
+		}
+		norm := normalizeRetryAfterHeader(v)
+		if norm == "" {
+			return -1, false
+		}
+		d, ok := parseBoundedRetryAfter(v, now)
+		if !ok {
+			return -1, false
+		}
+		if !hasVal {
+			resolved = d
+			canon = norm
+			hasVal = true
+		} else if canon != norm {
+			// Conflicting repeated Retry-After headers: refuse to guess or retry.
+			return -1, false
+		}
+	}
+	return resolved, true
 }
 
 func parseBoundedRetryAfter(val string, now time.Time) (time.Duration, bool) {

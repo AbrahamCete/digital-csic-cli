@@ -20,15 +20,21 @@ import (
 
 const (
 	defaultProtocolVersion      = "2025-06-18"
-	maxFrameBytes               = 10 << 20 // 10 MiB per JSON-RPC line
+	maxFrameBytes               = 10 << 20 // 10 MiB per JSON-RPC input line
+	defaultMaxResponseFrame     = 4 << 20  // 4 MiB per serialized JSON-RPC output frame
+	defaultMaxQueuedBytes       = 8 << 20  // 8 MiB cumulative queued output byte budget
 	maxConcurrentToolCalls      = 4
 	maxInflightToolCalls        = 16
 	defaultToolTimeout          = 25 * time.Second
 	eofDrainTimeout             = 5 * time.Second
+	defaultWriteStallTimeout    = 5 * time.Second
 	defaultWriteShutdownTimeout = 150 * time.Millisecond
 	writerQueueCapacity         = maxInflightToolCalls + 16
 	maxJSONValidationDepth      = 64
+	maxErrorMessageRunes        = 512
 )
+
+var errWriteStalled = errors.New("stdout writer stalled: backpressure timeout")
 
 var supportedProtocolVersions = map[string]bool{
 	"2024-11-05": true,
@@ -88,18 +94,87 @@ type inflightEntry struct {
 	clientCanceled *atomic.Bool
 }
 
+type queuedFrame struct {
+	payload []byte
+	idKey   string
+	token   uint64
+}
+
 type serveOptions struct {
 	toolTimeout          time.Duration
 	eofDrainTimeout      time.Duration
+	writeStallTimeout    time.Duration
 	writeShutdownTimeout time.Duration
+	maxResponseFrame     int
+	maxQueuedBytes       int
 }
 
 func defaultServeOptions() serveOptions {
 	return serveOptions{
 		toolTimeout:          defaultToolTimeout,
 		eofDrainTimeout:      eofDrainTimeout,
+		writeStallTimeout:    defaultWriteStallTimeout,
 		writeShutdownTimeout: defaultWriteShutdownTimeout,
+		maxResponseFrame:     defaultMaxResponseFrame,
+		maxQueuedBytes:       defaultMaxQueuedBytes,
 	}
+}
+
+type byteQueueBudget struct {
+	mu      sync.Mutex
+	max     int
+	used    int
+	changed chan struct{}
+}
+
+func newByteQueueBudget(max int) *byteQueueBudget {
+	return &byteQueueBudget{
+		max:     max,
+		changed: make(chan struct{}),
+	}
+}
+
+func (b *byteQueueBudget) acquire(ctx context.Context, writerDone <-chan struct{}, stallC <-chan time.Time, n int) error {
+	if n <= 0 || b.max <= 0 {
+		return nil
+	}
+	if n > b.max {
+		return errors.New("serialized frame exceeds output queue byte budget")
+	}
+	for {
+		b.mu.Lock()
+		if b.used+n <= b.max {
+			b.used += n
+			b.mu.Unlock()
+			return nil
+		}
+		ch := b.changed
+		b.mu.Unlock()
+
+		select {
+		case <-ch:
+		case <-writerDone:
+			return io.ErrClosedPipe
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-stallC:
+			return errWriteStalled
+		}
+	}
+}
+
+func (b *byteQueueBudget) release(n int) {
+	if n <= 0 || b.max <= 0 {
+		return
+	}
+	b.mu.Lock()
+	b.used -= n
+	if b.used < 0 {
+		b.used = 0
+	}
+	close(b.changed)
+	b.changed = make(chan struct{})
+	b.mu.Unlock()
 }
 
 // ServeStdio runs a strictly read-only MCP JSON-RPC 2.0 server over stdin/stdout.
@@ -120,8 +195,17 @@ func serveStdio(ctx context.Context, client *csic.Client, version string, stdin 
 	if opts.eofDrainTimeout <= 0 {
 		opts.eofDrainTimeout = eofDrainTimeout
 	}
+	if opts.writeStallTimeout <= 0 {
+		opts.writeStallTimeout = opts.eofDrainTimeout
+	}
 	if opts.writeShutdownTimeout <= 0 {
 		opts.writeShutdownTimeout = defaultWriteShutdownTimeout
+	}
+	if opts.maxResponseFrame <= 0 {
+		opts.maxResponseFrame = defaultMaxResponseFrame
+	}
+	if opts.maxQueuedBytes <= 0 {
+		opts.maxQueuedBytes = defaultMaxQueuedBytes
 	}
 
 	sessionCtx, sessionCancel := context.WithCancel(ctx)
@@ -142,12 +226,32 @@ func serveStdio(ctx context.Context, client *csic.Client, version string, stdin 
 		return fatalWriteErr
 	}
 
-	outCh := make(chan []byte, writerQueueCapacity)
+	var inflightMu sync.Mutex
+	inflight := map[string]inflightEntry{}
+	activeToolCalls := 0
+	var tokenSeq atomic.Uint64
+
+	releaseID := func(idKey string, tok uint64) {
+		if idKey == "" {
+			return
+		}
+		inflightMu.Lock()
+		if cur, exists := inflight[idKey]; exists && cur.token == tok {
+			delete(inflight, idKey)
+		}
+		inflightMu.Unlock()
+	}
+
+	budget := newByteQueueBudget(opts.maxQueuedBytes)
+	outCh := make(chan queuedFrame, writerQueueCapacity)
 	writerDone := make(chan struct{})
 	go func() {
 		defer close(writerDone)
-		for payload := range outCh {
-			if _, err := stdout.Write(payload); err != nil {
+		for frame := range outCh {
+			_, err := stdout.Write(frame.payload)
+			budget.release(len(frame.payload))
+			releaseID(frame.idKey, frame.token)
+			if err != nil {
 				setWriteErr(err)
 				sessionCancel()
 				return
@@ -159,52 +263,110 @@ func serveStdio(ctx context.Context, client *csic.Client, version string, stdin 
 	events := make(chan readEvent, 1)
 	go readFrames(sessionCtx, stdin, events, stdinEOF)
 
-	send := func(resp rpcResponse) error {
-		if err := getWriteErr(); err != nil {
-			return err
+	encodeFrame := func(resp rpcResponse) ([]byte, error) {
+		if resp.Error != nil {
+			resp.Error.Message = capErrorMessage(resp.Error.Message)
 		}
 		var buf bytes.Buffer
 		enc := json.NewEncoder(&buf)
 		enc.SetEscapeHTML(false)
 		if err := enc.Encode(resp); err != nil {
+			return nil, err
+		}
+		payload := escapeJSONDisplayControls(buf.Bytes())
+		if len(payload) > opts.maxResponseFrame {
+			fallback := toolJSONResponse(resp.ID, map[string]any{
+				"error": map[string]any{
+					"code":    "response_too_large",
+					"message": fmt.Sprintf("tool response exceeded %d-byte frame limit", opts.maxResponseFrame),
+				},
+			}, true)
+			buf.Reset()
+			enc2 := json.NewEncoder(&buf)
+			enc2.SetEscapeHTML(false)
+			if err := enc2.Encode(fallback); err != nil {
+				return nil, err
+			}
+			payload = escapeJSONDisplayControls(buf.Bytes())
+		}
+		return payload, nil
+	}
+
+	// sendTracked serializes resp, enforces per-frame and cumulative byte budgets,
+	// and enqueues onto outCh with a finite backpressure stall timeout independent of stdinEOF.
+	// On success, ownership of (idKey, tok) transfers to the writer goroutine until stdout.Write finishes.
+	sendTracked := func(resp rpcResponse, idKey string, tok uint64) error {
+		if err := getWriteErr(); err != nil {
+			releaseID(idKey, tok)
 			return err
 		}
-		payload := buf.Bytes()
+		payload, err := encodeFrame(resp)
+		if err != nil {
+			releaseID(idKey, tok)
+			return err
+		}
+
+		stallTimer := time.NewTimer(opts.writeStallTimeout)
+		defer stallTimer.Stop()
+
+		if err := budget.acquire(sessionCtx, writerDone, stallTimer.C, len(payload)); err != nil {
+			releaseID(idKey, tok)
+			if errors.Is(err, errWriteStalled) {
+				setWriteErr(err)
+				sessionCancel()
+				return err
+			}
+			if werr := getWriteErr(); werr != nil {
+				return werr
+			}
+			return err
+		}
+
+		frame := queuedFrame{payload: payload, idKey: idKey, token: tok}
 		select {
-		case outCh <- payload:
+		case outCh <- frame:
 			return nil
 		case <-writerDone:
+			budget.release(len(payload))
+			releaseID(idKey, tok)
 			if err := getWriteErr(); err != nil {
 				return err
 			}
 			return io.ErrClosedPipe
 		case <-sessionCtx.Done():
+			budget.release(len(payload))
+			releaseID(idKey, tok)
 			return getWriteErr()
-		case <-stdinEOF:
-			timer := time.NewTimer(opts.eofDrainTimeout)
-			defer timer.Stop()
-			select {
-			case outCh <- payload:
-				return nil
-			case <-writerDone:
-				if err := getWriteErr(); err != nil {
-					return err
-				}
-				return io.ErrClosedPipe
-			case <-sessionCtx.Done():
-				return getWriteErr()
-			case <-timer.C:
-				err := errors.New("stdout writer timed out during EOF drain: undelivered output")
-				setWriteErr(err)
-				sessionCancel()
-				return err
-			}
+		case <-stallTimer.C:
+			budget.release(len(payload))
+			releaseID(idKey, tok)
+			setWriteErr(errWriteStalled)
+			sessionCancel()
+			return errWriteStalled
 		}
 	}
 
-	var inflightMu sync.Mutex
-	inflight := map[string]inflightEntry{}
-	var tokenSeq atomic.Uint64
+	// sendSync sends a synchronous response for a valid request idKey, holding the ID in inflight
+	// until the writer goroutine actually completes stdout.Write.
+	sendSync := func(resp rpcResponse, idKey string) error {
+		if idKey == "" {
+			return sendTracked(resp, "", 0)
+		}
+		tok := tokenSeq.Add(1)
+		inflightMu.Lock()
+		if _, dup := inflight[idKey]; dup {
+			inflightMu.Unlock()
+			return sendTracked(rpcResponse{
+				JSONRPC: "2.0",
+				ID:      resp.ID,
+				Error:   &rpcError{Code: -32600, Message: "invalid request: duplicate in-flight request id"},
+			}, "", 0)
+		}
+		inflight[idKey] = inflightEntry{token: tok}
+		inflightMu.Unlock()
+		return sendTracked(resp, idKey, tok)
+	}
+
 	sem := make(chan struct{}, maxConcurrentToolCalls)
 	var wg sync.WaitGroup
 	initialized := false
@@ -240,6 +402,9 @@ func serveStdio(ctx context.Context, client *csic.Client, version string, stdin 
 	}
 
 	shutdown := func(drain time.Duration) error {
+		if getWriteErr() != nil {
+			drain = 0
+		}
 		var deadline time.Time
 		if drain > 0 {
 			deadline = time.Now().Add(drain)
@@ -252,7 +417,7 @@ func serveStdio(ctx context.Context, client *csic.Client, version string, stdin 
 		close(outCh)
 
 		waitBudget := opts.writeShutdownTimeout
-		if drain > 0 && sessionCtx.Err() == nil {
+		if drain > 0 && sessionCtx.Err() == nil && getWriteErr() == nil {
 			rem := time.Until(deadline)
 			if rem < 0 {
 				rem = 0
@@ -320,11 +485,11 @@ func serveStdio(ctx context.Context, client *csic.Client, version string, stdin 
 			return ev.err
 		}
 		if ev.tooLarge {
-			if err := send(rpcResponse{
+			if err := sendTracked(rpcResponse{
 				JSONRPC: "2.0",
 				ID:      json.RawMessage("null"),
 				Error:   &rpcError{Code: -32600, Message: fmt.Sprintf("invalid request: frame exceeds %d-byte limit", maxFrameBytes)},
-			}); err != nil {
+			}, "", 0); err != nil {
 				if werr := shutdown(0); werr != nil {
 					return werr
 				}
@@ -338,7 +503,7 @@ func serveStdio(ctx context.Context, client *csic.Client, version string, stdin 
 			continue
 		}
 		if !utf8.Valid(trimmed) {
-			if err := send(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32700, Message: "parse error: invalid UTF-8"}}); err != nil {
+			if err := sendTracked(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32700, Message: "parse error: invalid UTF-8"}}, "", 0); err != nil {
 				if werr := shutdown(0); werr != nil {
 					return werr
 				}
@@ -347,7 +512,7 @@ func serveStdio(ctx context.Context, client *csic.Client, version string, stdin 
 			continue
 		}
 		if !json.Valid(trimmed) {
-			if err := send(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32700, Message: "parse error: malformed JSON"}}); err != nil {
+			if err := sendTracked(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32700, Message: "parse error: malformed JSON"}}, "", 0); err != nil {
 				if werr := shutdown(0); werr != nil {
 					return werr
 				}
@@ -356,7 +521,7 @@ func serveStdio(ctx context.Context, client *csic.Client, version string, stdin 
 			continue
 		}
 		if trimmed[0] != '{' {
-			if err := send(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: expected JSON object"}}); err != nil {
+			if err := sendTracked(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: expected JSON object"}}, "", 0); err != nil {
 				if werr := shutdown(0); werr != nil {
 					return werr
 				}
@@ -367,15 +532,15 @@ func serveStdio(ctx context.Context, client *csic.Client, version string, stdin 
 
 		raw, err := parseObjectNoDuplicateKeys(trimmed)
 		if err != nil {
-			if err := send(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: " + err.Error()}}); err != nil {
+			if serr := sendTracked(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: " + err.Error()}}, "", 0); serr != nil {
 				if werr := shutdown(0); werr != nil {
 					return werr
 				}
-				return err
+				return serr
 			}
 			continue
 		}
-		extErr := error(nil)
+		var extErr error
 		for k, v := range raw {
 			if k == "jsonrpc" || k == "method" || k == "id" || k == "params" {
 				continue
@@ -386,18 +551,18 @@ func serveStdio(ctx context.Context, client *csic.Client, version string, stdin 
 			}
 		}
 		if extErr != nil {
-			if err := send(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: " + extErr.Error()}}); err != nil {
+			if serr := sendTracked(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: " + extErr.Error()}}, "", 0); serr != nil {
 				if werr := shutdown(0); werr != nil {
 					return werr
 				}
-				return err
+				return serr
 			}
 			continue
 		}
 
 		var jrpc string
 		if rawJrpc, ok := raw["jsonrpc"]; !ok || decodeStrictStringToken(rawJrpc, &jrpc) != nil || jrpc != "2.0" {
-			if err := send(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: jsonrpc must be \"2.0\""}}); err != nil {
+			if err := sendTracked(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: jsonrpc must be \"2.0\""}}, "", 0); err != nil {
 				if werr := shutdown(0); werr != nil {
 					return werr
 				}
@@ -407,7 +572,7 @@ func serveStdio(ctx context.Context, client *csic.Client, version string, stdin 
 		}
 		var method string
 		if rawMethod, ok := raw["method"]; !ok || decodeStrictStringToken(rawMethod, &method) != nil || strings.TrimSpace(method) == "" {
-			if err := send(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: method must be a non-empty string"}}); err != nil {
+			if err := sendTracked(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: method must be a non-empty string"}}, "", 0); err != nil {
 				if werr := shutdown(0); werr != nil {
 					return werr
 				}
@@ -422,8 +587,10 @@ func serveStdio(ctx context.Context, client *csic.Client, version string, stdin 
 				if p, ok := raw["params"]; ok {
 					if key, ok := parseCancelledNotificationParams(p); ok {
 						inflightMu.Lock()
-						if entry, exists := inflight[key]; exists {
-							entry.clientCanceled.Store(true)
+						if entry, exists := inflight[key]; exists && entry.cancel != nil {
+							if entry.clientCanceled != nil {
+								entry.clientCanceled.Store(true)
+							}
 							entry.cancel()
 						}
 						inflightMu.Unlock()
@@ -435,7 +602,7 @@ func serveStdio(ctx context.Context, client *csic.Client, version string, stdin 
 
 		idKey, validID := canonicalRequestID(idRaw)
 		if !validID {
-			if err := send(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: id must be a valid string or integer"}}); err != nil {
+			if err := sendTracked(rpcResponse{JSONRPC: "2.0", ID: json.RawMessage("null"), Error: &rpcError{Code: -32600, Message: "invalid request: id must be a valid string or integer"}}, "", 0); err != nil {
 				if werr := shutdown(0); werr != nil {
 					return werr
 				}
@@ -448,7 +615,7 @@ func serveStdio(ctx context.Context, client *csic.Client, version string, stdin 
 		_, dupInflight := inflight[idKey]
 		inflightMu.Unlock()
 		if dupInflight {
-			if err := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32600, Message: "invalid request: duplicate in-flight request id"}}); err != nil {
+			if err := sendTracked(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32600, Message: "invalid request: duplicate in-flight request id"}}, "", 0); err != nil {
 				if werr := shutdown(0); werr != nil {
 					return werr
 				}
@@ -460,7 +627,7 @@ func serveStdio(ctx context.Context, client *csic.Client, version string, stdin 
 		params, hasParams := raw["params"]
 		if hasParams {
 			if err := validateNoDuplicateKeysRecursive(params, 0); err != nil {
-				if serr := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32602, Message: "invalid params: " + err.Error()}}); serr != nil {
+				if serr := sendSync(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32602, Message: "invalid params: " + err.Error()}}, idKey); serr != nil {
 					if werr := shutdown(0); werr != nil {
 						return werr
 					}
@@ -473,7 +640,7 @@ func serveStdio(ctx context.Context, client *csic.Client, version string, stdin 
 		switch method {
 		case "initialize":
 			if initialized {
-				if err := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32600, Message: "invalid request: server already initialized"}}); err != nil {
+				if err := sendSync(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32600, Message: "invalid request: server already initialized"}}, idKey); err != nil {
 					if werr := shutdown(0); werr != nil {
 						return werr
 					}
@@ -485,7 +652,7 @@ func serveStdio(ctx context.Context, client *csic.Client, version string, stdin 
 			if okInit {
 				initialized = true
 			}
-			if err := send(resp); err != nil {
+			if err := sendSync(resp, idKey); err != nil {
 				if werr := shutdown(0); werr != nil {
 					return werr
 				}
@@ -495,7 +662,7 @@ func serveStdio(ctx context.Context, client *csic.Client, version string, stdin 
 		case "ping":
 			if hasParams {
 				if err := validateEmptyObjectParams(params); err != nil {
-					if serr := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32602, Message: "invalid ping params: " + err.Error()}}); serr != nil {
+					if serr := sendSync(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32602, Message: "invalid ping params: " + err.Error()}}, idKey); serr != nil {
 						if werr := shutdown(0); werr != nil {
 							return werr
 						}
@@ -504,7 +671,7 @@ func serveStdio(ctx context.Context, client *csic.Client, version string, stdin 
 					continue
 				}
 			}
-			if err := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Result: map[string]any{}}); err != nil {
+			if err := sendSync(rpcResponse{JSONRPC: "2.0", ID: idRaw, Result: map[string]any{}}, idKey); err != nil {
 				if werr := shutdown(0); werr != nil {
 					return werr
 				}
@@ -513,7 +680,7 @@ func serveStdio(ctx context.Context, client *csic.Client, version string, stdin 
 
 		case "tools/list":
 			if !initialized {
-				if err := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32600, Message: "invalid request: server not initialized"}}); err != nil {
+				if err := sendSync(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32600, Message: "invalid request: server not initialized"}}, idKey); err != nil {
 					if werr := shutdown(0); werr != nil {
 						return werr
 					}
@@ -523,7 +690,7 @@ func serveStdio(ctx context.Context, client *csic.Client, version string, stdin 
 			}
 			if hasParams {
 				if err := validateToolsListParams(params); err != nil {
-					if serr := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32602, Message: "invalid tools/list params: " + err.Error()}}); serr != nil {
+					if serr := sendSync(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32602, Message: "invalid tools/list params: " + err.Error()}}, idKey); serr != nil {
 						if werr := shutdown(0); werr != nil {
 							return werr
 						}
@@ -532,7 +699,7 @@ func serveStdio(ctx context.Context, client *csic.Client, version string, stdin 
 					continue
 				}
 			}
-			if err := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Result: map[string]any{"tools": listTools()}}); err != nil {
+			if err := sendSync(rpcResponse{JSONRPC: "2.0", ID: idRaw, Result: map[string]any{"tools": listTools()}}, idKey); err != nil {
 				if werr := shutdown(0); werr != nil {
 					return werr
 				}
@@ -541,7 +708,7 @@ func serveStdio(ctx context.Context, client *csic.Client, version string, stdin 
 
 		case "tools/call":
 			if !initialized {
-				if err := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32600, Message: "invalid request: server not initialized"}}); err != nil {
+				if err := sendSync(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32600, Message: "invalid request: server not initialized"}}, idKey); err != nil {
 					if werr := shutdown(0); werr != nil {
 						return werr
 					}
@@ -550,7 +717,7 @@ func serveStdio(ctx context.Context, client *csic.Client, version string, stdin 
 				continue
 			}
 			if !hasParams {
-				if err := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32602, Message: "invalid tools/call params: missing params"}}); err != nil {
+				if err := sendSync(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32602, Message: "invalid tools/call params: missing params"}}, idKey); err != nil {
 					if werr := shutdown(0); werr != nil {
 						return werr
 					}
@@ -567,7 +734,7 @@ func serveStdio(ctx context.Context, client *csic.Client, version string, stdin 
 			if _, dup := inflight[idKey]; dup {
 				inflightMu.Unlock()
 				cancel()
-				if err := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32600, Message: "invalid request: duplicate in-flight request id"}}); err != nil {
+				if err := sendTracked(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32600, Message: "invalid request: duplicate in-flight request id"}}, "", 0); err != nil {
 					if werr := shutdown(0); werr != nil {
 						return werr
 					}
@@ -575,10 +742,10 @@ func serveStdio(ctx context.Context, client *csic.Client, version string, stdin 
 				}
 				continue
 			}
-			if len(inflight) >= maxInflightToolCalls {
+			if activeToolCalls >= maxInflightToolCalls {
 				inflightMu.Unlock()
 				cancel()
-				if err := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32000, Message: "server busy: too many concurrent tool calls"}}); err != nil {
+				if err := sendSync(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32000, Message: "server busy: too many concurrent tool calls"}}, idKey); err != nil {
 					if werr := shutdown(0); werr != nil {
 						return werr
 					}
@@ -587,6 +754,7 @@ func serveStdio(ctx context.Context, client *csic.Client, version string, stdin 
 				continue
 			}
 			inflight[idKey] = inflightEntry{token: tok, cancel: cancel, clientCanceled: clientCanceled}
+			activeToolCalls++
 			inflightMu.Unlock()
 
 			idCopy := append(json.RawMessage(nil), idRaw...)
@@ -595,11 +763,15 @@ func serveStdio(ctx context.Context, client *csic.Client, version string, stdin 
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
+				transferred := false
 				defer func() {
 					cancel()
 					inflightMu.Lock()
-					if cur, exists := inflight[idKey]; exists && cur.token == tok {
-						delete(inflight, idKey)
+					activeToolCalls--
+					if !transferred {
+						if cur, exists := inflight[idKey]; exists && cur.token == tok {
+							delete(inflight, idKey)
+						}
 					}
 					inflightMu.Unlock()
 				}()
@@ -609,12 +781,14 @@ func serveStdio(ctx context.Context, client *csic.Client, version string, stdin 
 					defer func() { <-sem }()
 				case <-reqCtx.Done():
 					if !clientCanceled.Load() && sessionCtx.Err() == nil && errors.Is(reqCtx.Err(), context.DeadlineExceeded) {
-						_ = send(toolJSONResponse(idCopy, map[string]any{
+						if err := sendTracked(toolJSONResponse(idCopy, map[string]any{
 							"error": map[string]any{
 								"code":    "timeout",
 								"message": "tool call timed out waiting for execution slot",
 							},
-						}, true))
+						}, true), idKey, tok); err == nil {
+							transferred = true
+						}
 					}
 					return
 				}
@@ -624,22 +798,26 @@ func serveStdio(ctx context.Context, client *csic.Client, version string, stdin 
 					return
 				}
 				if errors.Is(reqCtx.Err(), context.DeadlineExceeded) {
-					_ = send(toolJSONResponse(idCopy, map[string]any{
+					if err := sendTracked(toolJSONResponse(idCopy, map[string]any{
 						"error": map[string]any{
 							"code":    "timeout",
 							"message": "tool call timed out",
 						},
-					}, true))
+					}, true), idKey, tok); err == nil {
+						transferred = true
+					}
 					return
 				}
 				if reqCtx.Err() != nil {
 					return
 				}
-				_ = send(resp)
+				if err := sendTracked(resp, idKey, tok); err == nil {
+					transferred = true
+				}
 			}()
 
 		default:
-			if err := send(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32601, Message: fmt.Sprintf("method not found: %s", method)}}); err != nil {
+			if err := sendSync(rpcResponse{JSONRPC: "2.0", ID: idRaw, Error: &rpcError{Code: -32601, Message: fmt.Sprintf("method not found: %s", sanitizeDisplayText(method, 64))}}, idKey); err != nil {
 				if werr := shutdown(0); werr != nil {
 					return werr
 				}
@@ -713,6 +891,57 @@ func readFrames(ctx context.Context, r io.Reader, out chan<- readEvent, eofSigna
 			break
 		}
 	}
+}
+
+func escapeJSONDisplayControls(raw []byte) []byte {
+	var out bytes.Buffer
+	out.Grow(len(raw))
+	for i := 0; i < len(raw); {
+		r, size := utf8.DecodeRune(raw[i:])
+		if shouldEscapeDisplayRune(r) {
+			fmt.Fprintf(&out, "\\u%04x", r)
+		} else {
+			out.Write(raw[i : i+size])
+		}
+		i += size
+	}
+	return out.Bytes()
+}
+
+func shouldEscapeDisplayRune(r rune) bool {
+	return r == 0x7f ||
+		(r >= 0x80 && r <= 0x9f) ||
+		r == 0x061c ||
+		r == 0x200e || r == 0x200f ||
+		(r >= 0x202a && r <= 0x202e) ||
+		(r >= 0x2066 && r <= 0x2069) ||
+		r == 0x2028 || r == 0x2029
+}
+
+func sanitizeDisplayText(s string, maxRunes int) string {
+	var b strings.Builder
+	count := 0
+	for _, r := range s {
+		if r < 0x20 || shouldEscapeDisplayRune(r) {
+			continue
+		}
+		if maxRunes > 0 && count >= maxRunes {
+			b.WriteString("...")
+			break
+		}
+		b.WriteRune(r)
+		count++
+	}
+	return b.String()
+}
+
+func capErrorMessage(msg string) string {
+	s := strings.TrimSpace(msg)
+	if utf8.RuneCountInString(s) <= maxErrorMessageRunes {
+		return s
+	}
+	r := []rune(s)
+	return string(r[:maxErrorMessageRunes]) + "..."
 }
 
 func trimJSONWhitespace(b []byte) []byte {
@@ -906,42 +1135,80 @@ func parseObjectNoDuplicateKeys(raw []byte) (map[string]json.RawMessage, error) 
 	return fields, nil
 }
 
-func validateNoDuplicateKeysRecursive(raw []byte, depth int) error {
-	if depth > maxJSONValidationDepth {
-		return errors.New("JSON nesting depth exceeded")
-	}
+// validateNoDuplicateKeysRecursive performs a single-pass streaming scan over raw JSON bytes
+// without copying nested subtrees per level, rejecting duplicate object keys and excessive nesting depth.
+func validateNoDuplicateKeysRecursive(raw []byte, startDepth int) error {
 	trimmed := trimJSONWhitespace(raw)
 	if len(trimmed) == 0 {
 		return errors.New("empty JSON value")
 	}
-	switch trimmed[0] {
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+	if err := validateJSONValueStream(dec, startDepth); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return errors.New("unexpected trailing JSON tokens")
+	}
+	return nil
+}
+
+func validateJSONValueStream(dec *json.Decoder, depth int) error {
+	if depth > maxJSONValidationDepth {
+		return errors.New("JSON nesting depth exceeded")
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch delim {
 	case '{':
-		fields, err := parseObjectNoDuplicateKeys(trimmed)
+		seen := make(map[string]struct{})
+		for dec.More() {
+			keyTok, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			key, ok := keyTok.(string)
+			if !ok {
+				return errors.New("expected string key")
+			}
+			if _, exists := seen[key]; exists {
+				return fmt.Errorf("duplicate key %q", sanitizeDisplayText(key, 64))
+			}
+			seen[key] = struct{}{}
+			if err := validateJSONValueStream(dec, depth+1); err != nil {
+				return err
+			}
+		}
+		endTok, err := dec.Token()
 		if err != nil {
 			return err
 		}
-		for _, v := range fields {
-			if err := validateNoDuplicateKeysRecursive(v, depth+1); err != nil {
-				return err
-			}
+		if endDelim, ok := endTok.(json.Delim); !ok || endDelim != '}' {
+			return errors.New("unterminated JSON object")
 		}
 		return nil
 	case '[':
-		var elems []json.RawMessage
-		if err := json.Unmarshal(trimmed, &elems); err != nil {
-			return err
-		}
-		for _, el := range elems {
-			if err := validateNoDuplicateKeysRecursive(el, depth+1); err != nil {
+		for dec.More() {
+			if err := validateJSONValueStream(dec, depth+1); err != nil {
 				return err
 			}
 		}
-		return nil
-	default:
-		if !json.Valid(trimmed) {
-			return errors.New("invalid JSON value")
+		endTok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		if endDelim, ok := endTok.(json.Delim); !ok || endDelim != ']' {
+			return errors.New("unterminated JSON array")
 		}
 		return nil
+	default:
+		return errors.New("unexpected JSON delimiter")
 	}
 }
 
@@ -992,7 +1259,7 @@ func validateEmptyObjectParams(raw json.RawMessage) error {
 	}
 	for k, v := range fields {
 		if k != "_meta" {
-			return fmt.Errorf("unexpected parameter %q", k)
+			return fmt.Errorf("unexpected parameter %q", sanitizeDisplayText(k, 64))
 		}
 		if err := validateMetaObject(v); err != nil {
 			return err
@@ -1021,8 +1288,10 @@ func validateToolsListParams(raw json.RawMessage) error {
 			if err := decodeStrictStringToken(v, &s); err != nil {
 				return errors.New("cursor must be a valid string")
 			}
+			// This server returns all tools in a single page and never issues cursors.
+			return errors.New("invalid or unsupported cursor")
 		default:
-			return fmt.Errorf("unexpected parameter %q", k)
+			return fmt.Errorf("unexpected parameter %q", sanitizeDisplayText(k, 64))
 		}
 	}
 	return nil
@@ -1105,14 +1374,14 @@ func listTools() []toolDefinition {
 	return []toolDefinition{
 		{
 			Name:        "csic_search",
-			Description: "Search Spain's Digital.CSIC open-science institutional repository via its public OpenSearch Atom XML endpoint (/open-search/). Compensates for Digital.CSIC's verified rpp-1 pagination quirk by requesting rpp=limit+1 (capped at 100) and reporting requested_limit, requested_rpp, returned, and optional total_results transparently.",
+			Description: "Search Spain's Digital.CSIC open-science institutional repository via its public OpenSearch Atom XML endpoint (/open-search/). Maps logical start=1 to wire start=0 so the first match is not dropped, forwards start > 1 directly, and reports start, wire_start, start_index, requested_limit, requested_rpp, upstream_count, returned, and optional total_results separately without auto-crawling (upstream may return short or overlapping pages).",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
 				"required":             []string{"query"},
 				"properties": map[string]any{
-					"query": map[string]any{"type": "string", "minLength": 1, "maxLength": 500, "description": "Full-text search query."},
-					"start": map[string]any{"type": "integer", "minimum": 1, "maximum": 100000, "description": "1-based start offset (default 1)."},
+					"query": map[string]any{"type": "string", "minLength": 1, "maxLength": 500, "description": "Full-text search query (up to 500 Unicode characters)."},
+					"start": map[string]any{"type": "integer", "minimum": 1, "maximum": 100000, "description": "Logical 1-based start offset (default 1; start=1 maps to wire start=0)."},
 					"limit": map[string]any{"type": "integer", "minimum": 1, "maximum": 100, "description": "Maximum entries to return (default 10, max 100)."},
 				},
 			},
@@ -1147,12 +1416,12 @@ func listTools() []toolDefinition {
 		},
 		{
 			Name:        "csic_list_sets",
-			Description: "List one single OAI-PMH ListSets page of CSIC institutes, communities (com_*), and collections (col_*). Never auto-paginates (respects Crawl-delay: 3); pass next_resumption_token in a subsequent call to fetch the next page.",
+			Description: "List one single OAI-PMH ListSets page of CSIC institutes, communities (com_*), and collections (col_*). Never auto-paginates; within this MCP server process outbound requests to the same origin are paced to >= 3s apart (robots.txt Crawl-delay: 3). Pass next_resumption_token in a subsequent call to fetch the next page.",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
 				"properties": map[string]any{
-					"resumption_token": map[string]any{"type": "string", "minLength": 1, "maxLength": 512, "description": "Optional OAI-PMH resumptionToken returned by a previous call."},
+					"resumption_token": map[string]any{"type": "string", "minLength": 1, "maxLength": 512, "description": "Optional opaque OAI-PMH resumptionToken returned by a previous call."},
 					"search":           map[string]any{"type": "string", "minLength": 1, "maxLength": 256, "description": "Optional accent-insensitive filter applied to the current page only."},
 				},
 			},
@@ -1160,7 +1429,7 @@ func listTools() []toolDefinition {
 		},
 		{
 			Name:        "csic_harvest_records",
-			Description: "Harvest a single bounded OAI-PMH 2.0 ListRecords page (up to 100 records) without auto-pagination (respecting robots.txt Crawl-delay: 3). Per OAI-PMH 2.0, resumption_token is exclusive and cannot be combined with metadata_prefix, set, from, or until.",
+			Description: "Harvest a single bounded OAI-PMH 2.0 ListRecords page (up to 100 records) without auto-pagination; outbound requests within this MCP server process are paced to >= 3s apart (robots.txt Crawl-delay: 3). Per OAI-PMH 2.0, resumption_token is exclusive and cannot be combined with metadata_prefix, set, from, or until.",
 			InputSchema: map[string]any{
 				"type":                 "object",
 				"additionalProperties": false,
@@ -1169,7 +1438,7 @@ func listTools() []toolDefinition {
 					"set":              map[string]any{"type": "string", "minLength": 1, "maxLength": 128, "description": "Optional OAI-PMH setSpec (e.g. com_10261_25). Forbidden when resumption_token is set."},
 					"from":             map[string]any{"type": "string", "minLength": 10, "maxLength": 20, "description": "Optional OAI-PMH start date (YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ). Forbidden when resumption_token is set."},
 					"until":            map[string]any{"type": "string", "minLength": 10, "maxLength": 20, "description": "Optional OAI-PMH end date (YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ). Forbidden when resumption_token is set."},
-					"resumption_token": map[string]any{"type": "string", "minLength": 1, "maxLength": 512, "description": "Exclusive OAI-PMH resumptionToken for fetching the next page."},
+					"resumption_token": map[string]any{"type": "string", "minLength": 1, "maxLength": 512, "description": "Exclusive opaque OAI-PMH resumptionToken for fetching the next page."},
 					"limit":            map[string]any{"type": "integer", "minimum": 0, "maximum": 100, "description": "Optional client-side cap on records returned from this single page (0 = all in page)."},
 				},
 			},
@@ -1192,10 +1461,10 @@ func parseStrictArgs(raw json.RawMessage, allowed map[string]bool) (map[string]j
 	}
 	for k, v := range fields {
 		if !allowed[k] {
-			return nil, fmt.Errorf("unknown argument %q", k)
+			return nil, fmt.Errorf("unknown argument %q", sanitizeDisplayText(k, 64))
 		}
 		if bytes.Equal(trimJSONWhitespace(v), []byte("null")) {
-			return nil, fmt.Errorf("argument %q must not be null", k)
+			return nil, fmt.Errorf("argument %q must not be null", sanitizeDisplayText(k, 64))
 		}
 	}
 	return fields, nil
@@ -1237,19 +1506,24 @@ func decodeRequiredNonBlank(fields map[string]json.RawMessage, name string) (str
 }
 
 func invalidParamsError(id json.RawMessage, msg string) rpcResponse {
-	return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: "invalid arguments: " + msg}}
+	return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: "invalid arguments: " + capErrorMessage(msg)}}
 }
 
+// toolJSONResponse serializes tool payloads using compact JSON to prevent nested
+// pretty-printing amplification inside JSON-RPC text frames.
 func toolJSONResponse(id json.RawMessage, payload any, isError bool) rpcResponse {
-	b, err := json.MarshalIndent(payload, "", "  ")
-	if err != nil {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(payload); err != nil {
 		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32603, Message: "failed to encode tool response"}}
 	}
+	text := strings.TrimSuffix(buf.String(), "\n")
 	return rpcResponse{
 		JSONRPC: "2.0",
 		ID:      id,
 		Result: toolCallResult{
-			Content: []toolContent{{Type: "text", Text: string(b)}},
+			Content: []toolContent{{Type: "text", Text: text}},
 			IsError: isError,
 		},
 	}
@@ -1261,7 +1535,7 @@ func mapDomainError(id json.RawMessage, err error) rpcResponse {
 		return toolJSONResponse(id, map[string]any{
 			"error": map[string]any{
 				"code":    "invalid_arguments",
-				"message": valErr.Message,
+				"message": capErrorMessage(valErr.Message),
 			},
 		}, true)
 	}
@@ -1270,7 +1544,7 @@ func mapDomainError(id json.RawMessage, err error) rpcResponse {
 		return toolJSONResponse(id, map[string]any{
 			"error": map[string]any{
 				"code":    "not_found",
-				"message": nfErr.Message,
+				"message": capErrorMessage(nfErr.Message),
 			},
 		}, true)
 	}
@@ -1283,16 +1557,24 @@ func mapDomainError(id json.RawMessage, err error) rpcResponse {
 		return toolJSONResponse(id, map[string]any{
 			"error": map[string]any{
 				"code":        code,
-				"message":     upErr.Error(),
+				"message":     capErrorMessage(upErr.Error()),
 				"status_code": upErr.StatusCode,
 				"retry_after": upErr.RetryAfter,
+			},
+		}, true)
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return toolJSONResponse(id, map[string]any{
+			"error": map[string]any{
+				"code":    "timeout",
+				"message": "upstream request timed out",
 			},
 		}, true)
 	}
 	return toolJSONResponse(id, map[string]any{
 		"error": map[string]any{
 			"code":    "internal_error",
-			"message": err.Error(),
+			"message": capErrorMessage(err.Error()),
 		},
 	}, true)
 }
@@ -1498,7 +1780,7 @@ func handleToolCall(ctx context.Context, client *csic.Client, id json.RawMessage
 				return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: "invalid tools/call params: " + err.Error()}}
 			}
 		default:
-			return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: fmt.Sprintf("invalid tools/call params: unknown field %q", k)}}
+			return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: fmt.Sprintf("invalid tools/call params: unknown field %q", sanitizeDisplayText(k, 64))}}
 		}
 	}
 	rawName, okName := topFields["name"]
@@ -1565,6 +1847,6 @@ func handleToolCall(ctx context.Context, client *csic.Client, id json.RawMessage
 		return toolJSONResponse(id, res, false)
 
 	default:
-		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: fmt.Sprintf("unknown tool: %s", toolName)}}
+		return rpcResponse{JSONRPC: "2.0", ID: id, Error: &rpcError{Code: -32602, Message: fmt.Sprintf("unknown tool: %s", sanitizeDisplayText(toolName, 64))}}
 	}
 }

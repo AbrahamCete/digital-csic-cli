@@ -88,7 +88,7 @@ func TestCLICommandsAndExitCodes(t *testing.T) {
 		var out, errBuf bytes.Buffer
 		app := &App{
 			Version: "v0.1.0",
-			Client:  csic.NewClient(csic.WithBaseURL(srv.URL), csic.WithRetryDelay(0)),
+			Client:  csic.NewClient(csic.WithBaseURL(srv.URL), csic.WithRetryDelay(0), csic.WithMinInterval(0)),
 			Stdout:  &out,
 			Stderr:  &errBuf,
 		}
@@ -202,7 +202,7 @@ func TestCLICommandsAndExitCodes(t *testing.T) {
 		var errBuf bytes.Buffer
 		app := &App{
 			Version: "v0.1.0",
-			Client:  csic.NewClient(csic.WithBaseURL(srv.URL), csic.WithRetryDelay(0)),
+			Client:  csic.NewClient(csic.WithBaseURL(srv.URL), csic.WithRetryDelay(0), csic.WithMinInterval(0)),
 			Stdout:  failingWriter{},
 			Stderr:  &errBuf,
 		}

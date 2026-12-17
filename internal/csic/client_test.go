@@ -311,7 +311,7 @@ func TestLoopbackMixedCaseLocalhostIgnoresHTTPProxy(t *testing.T) {
 	t.Setenv("HTTP_PROXY", "http://127.0.0.1:1")
 	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:1")
 
-	c := NewClient(WithBaseURL(mixedURL), WithRetryDelay(0))
+	c := NewClient(WithBaseURL(mixedURL), WithRetryDelay(0), WithMinInterval(0))
 	res, err := c.Recent(context.Background(), RecentOptions{Limit: 10})
 	if err != nil {
 		t.Fatalf("expected loopback override to bypass HTTP_PROXY, got error: %v", err)
@@ -335,7 +335,7 @@ func TestClientSearchOpenSearchAndQuirks(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c := NewClient(WithBaseURL(srv.URL), WithRetryDelay(0), WithNowFunc(func() time.Time {
+	c := NewClient(WithBaseURL(srv.URL), WithRetryDelay(0), WithMinInterval(0), WithNowFunc(func() time.Time {
 		return time.Date(2026, 12, 17, 20, 0, 0, 0, time.UTC)
 	}))
 
@@ -346,11 +346,11 @@ func TestClientSearchOpenSearchAndQuirks(t *testing.T) {
 	if !strings.Contains(seenUA, "digital-csic-cli/0.1") {
 		t.Fatalf("unexpected User-Agent: %q", seenUA)
 	}
-	if !strings.Contains(seenQuery, "rpp=6") || !strings.Contains(seenQuery, "format=atom") || !strings.Contains(seenQuery, "start=1") {
+	if !strings.Contains(seenQuery, "rpp=6") || !strings.Contains(seenQuery, "format=atom") || !strings.Contains(seenQuery, "start=0") {
 		t.Fatalf("unexpected OpenSearch query: %q", seenQuery)
 	}
-	if res.RequestedLimit != 5 || res.RequestedRPP != 6 || res.Returned != 2 {
-		t.Fatalf("unexpected counts: limit=%d rpp=%d returned=%d", res.RequestedLimit, res.RequestedRPP, res.Returned)
+	if res.Start != 1 || res.WireStart != 0 || res.RequestedLimit != 5 || res.RequestedRPP != 6 || res.UpstreamCount != 2 || res.Returned != 2 {
+		t.Fatalf("unexpected counts: start=%d wire_start=%d limit=%d rpp=%d upstream=%d returned=%d", res.Start, res.WireStart, res.RequestedLimit, res.RequestedRPP, res.UpstreamCount, res.Returned)
 	}
 	if res.TotalResults == nil || *res.TotalResults != 53668 {
 		t.Fatalf("unexpected total_results: %v", res.TotalResults)
@@ -397,7 +397,7 @@ func TestClientRecordOAIDCAndDataCite(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c := NewClient(WithBaseURL(srv.URL), WithRetryDelay(0))
+	c := NewClient(WithBaseURL(srv.URL), WithRetryDelay(0), WithMinInterval(0))
 
 	t.Run("oai_dc separates funder DOI and filters placeholder", func(t *testing.T) {
 		res, err := c.Record(context.Background(), RecordOptions{ID: "https://hdl.handle.net/10261/1399", MetadataPrefix: PrefixOAIDC})
@@ -473,7 +473,7 @@ func TestClientSetsHarvestAndResumptionTokenEncoding(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c := NewClient(WithBaseURL(srv.URL), WithRetryDelay(0))
+	c := NewClient(WithBaseURL(srv.URL), WithRetryDelay(0), WithMinInterval(0))
 
 	t.Run("ListSets encodes slash as %2F and filters accent-insensitively", func(t *testing.T) {
 		res, err := c.Sets(context.Background(), SetsOptions{ResumptionToken: "////100", Search: "biologica"})
@@ -584,7 +584,7 @@ func TestClientTransportHardening(t *testing.T) {
 				w.Header().Set("Retry-After", "30")
 				w.WriteHeader(status)
 			}))
-			c := NewClient(WithBaseURL(srv.URL), WithRetryDelay(0))
+			c := NewClient(WithBaseURL(srv.URL), WithRetryDelay(0), WithMinInterval(0))
 			_, err := c.Recent(context.Background(), RecentOptions{})
 			srv.Close()
 			if hits.Load() != 1 {
@@ -609,7 +609,7 @@ func TestClientTransportHardening(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		c := NewClient(WithBaseURL(srv.URL), WithRetryDelay(0))
+		c := NewClient(WithBaseURL(srv.URL), WithRetryDelay(0), WithMinInterval(0))
 		res, err := c.Recent(context.Background(), RecentOptions{})
 		if err != nil {
 			t.Fatalf("expected retry success, got %v", err)
@@ -628,7 +628,7 @@ func TestClientTransportHardening(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		c := NewClient(WithBaseURL(srv.URL), WithRetryDelay(0))
+		c := NewClient(WithBaseURL(srv.URL), WithRetryDelay(0), WithMinInterval(0))
 		_, err := c.Recent(context.Background(), RecentOptions{})
 		if hits.Load() != 1 {
 			t.Fatalf("expected 1 attempt when Retry-After > 5s, got %d", hits.Load())
@@ -646,7 +646,7 @@ func TestClientTransportHardening(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		c := NewClient(WithBaseURL(srv.URL), WithRetryDelay(0))
+		c := NewClient(WithBaseURL(srv.URL), WithRetryDelay(0), WithMinInterval(0))
 		_, err := c.Recent(context.Background(), RecentOptions{})
 		if err == nil {
 			t.Fatal("expected redirect error")
@@ -662,7 +662,7 @@ func TestClientTransportHardening(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		c := NewClient(WithBaseURL(srv.URL), WithRetryDelay(0))
+		c := NewClient(WithBaseURL(srv.URL), WithRetryDelay(0), WithMinInterval(0))
 		_, err := c.Recent(context.Background(), RecentOptions{})
 		var up *UpstreamError
 		if !errors.As(err, &up) || !strings.Contains(up.Message, "safety limit") {
@@ -680,47 +680,69 @@ func TestLiveDigitalCSIC(t *testing.T) {
 	}
 
 	c := NewClient()
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 
-	// Respect digital.csic.es robots.txt Crawl-delay: 3 between live requests.
-	t.Log("1/5 Live OpenSearch Atom...")
+	// Client automatically enforces >= 3s per-origin Crawl-delay between consecutive live calls.
+	t0 := time.Now()
+	t.Log("1/7 Live OpenSearch Atom (exact-title query -> 10261/1399 via wire start=0)...")
+	exactRes, err := c.Search(ctx, SearchOptions{
+		Query: `"An analysis of the Sargasso Sea resource and the consequences for database composition"`,
+		Start: 1,
+		Limit: 5,
+	})
+	if err != nil {
+		t.Fatalf("live exact Search failed: %v", err)
+	}
+	if exactRes.Returned == 0 || exactRes.Entries[0].Handle != "10261/1399" {
+		t.Fatalf("expected 10261/1399 on live exact-title search, got returned=%d entries=%+v", exactRes.Returned, exactRes.Entries)
+	}
+	t.Logf("Exact OpenSearch OK: returned=%d wire_start=%d first=%s", exactRes.Returned, exactRes.WireStart, exactRes.Entries[0].Handle)
+
+	t.Log("2/7 Live OpenSearch Atom (water)...")
 	sRes, err := c.Search(ctx, SearchOptions{Query: "water", Start: 1, Limit: 3})
 	if err != nil {
 		t.Fatalf("live Search failed: %v", err)
+	}
+	if elapsed := time.Since(t0); elapsed < 2900*time.Millisecond {
+		t.Fatalf("expected Client built-in >= 3s pacing between live calls, elapsed=%v", elapsed)
 	}
 	if sRes.Returned == 0 || sRes.TotalResults == nil || *sRes.TotalResults <= 0 {
 		t.Fatalf("unexpected live Search result: returned=%d total=%v", sRes.Returned, sRes.TotalResults)
 	}
 	t.Logf("OpenSearch OK: returned=%d total_results=%d first=%q (%s)", sRes.Returned, *sRes.TotalResults, sRes.Entries[0].Title, sRes.Entries[0].Handle)
 
-	time.Sleep(3200 * time.Millisecond)
+	t.Log("3/7 Live OAI-PMH GetRecord 10261/324156 (oai_dc DOI accuracy)...")
+	r324, err := c.Record(ctx, RecordOptions{ID: "10261/324156", MetadataPrefix: PrefixOAIDC})
+	if err != nil {
+		t.Fatalf("live Record 10261/324156 failed: %v", err)
+	}
+	if r324.Record.DOI != "10.1371/journal.pone.0203308" {
+		t.Fatalf("live 10261/324156 wrong DOI: got %q (all=%v)", r324.Record.DOI, r324.Record.DOIs)
+	}
+	t.Logf("GetRecord 324156 OK: doi=%s dois=%v", r324.Record.DOI, r324.Record.DOIs)
 
-	t.Log("2/5 Live OAI-PMH GetRecord (oai_dc)...")
+	t.Log("4/7 Live OAI-PMH GetRecord 10261/1399 (oai_dc)...")
 	rDC, err := c.Record(ctx, RecordOptions{ID: "10261/1399", MetadataPrefix: PrefixOAIDC})
 	if err != nil {
 		t.Fatalf("live Record oai_dc failed: %v", err)
 	}
-	if rDC.Record.Handle != "10261/1399" || rDC.Record.DOI == "" || rDC.Record.OpenAccess == nil || !*rDC.Record.OpenAccess {
+	if rDC.Record.Handle != "10261/1399" || rDC.Record.DOI != "10.1186/1471-2105-7-213" || rDC.Record.OpenAccess == nil || !*rDC.Record.OpenAccess {
 		t.Fatalf("unexpected live Record oai_dc: %+v", rDC.Record)
 	}
 	t.Logf("GetRecord oai_dc OK: title=%q doi=%s open_access=%v", rDC.Record.Title, rDC.Record.DOI, *rDC.Record.OpenAccess)
 
-	time.Sleep(3200 * time.Millisecond)
-
-	t.Log("3/5 Live OAI-PMH GetRecord (datacite)...")
+	t.Log("5/7 Live OAI-PMH GetRecord 10261/1399 (datacite)...")
 	rCite, err := c.Record(ctx, RecordOptions{ID: "https://hdl.handle.net/10261/1399", MetadataPrefix: PrefixDataCite})
 	if err != nil {
 		t.Fatalf("live Record datacite failed: %v", err)
 	}
-	if rCite.Record.PublicationYear == nil || *rCite.Record.PublicationYear != 2006 {
-		t.Fatalf("unexpected live Record datacite year: %v", rCite.Record.PublicationYear)
+	if rCite.Record.PublicationYear == nil || *rCite.Record.PublicationYear != 2006 || rCite.Record.DOI != "10.1186/1471-2105-7-213" {
+		t.Fatalf("unexpected live Record datacite: year=%v doi=%q", rCite.Record.PublicationYear, rCite.Record.DOI)
 	}
 	t.Logf("GetRecord datacite OK: year=%d doi=%s", *rCite.Record.PublicationYear, rCite.Record.DOI)
 
-	time.Sleep(3200 * time.Millisecond)
-
-	t.Log("4/5 Live Site Recent RSS 2.0...")
+	t.Log("6/7 Live Site Recent RSS 2.0...")
 	recRes, err := c.Recent(ctx, RecentOptions{Limit: 5})
 	if err != nil {
 		t.Fatalf("live Recent failed: %v", err)
@@ -730,9 +752,7 @@ func TestLiveDigitalCSIC(t *testing.T) {
 	}
 	t.Logf("Recent RSS OK: total=%d count=%d first=%q", recRes.TotalInFeed, recRes.Count, recRes.Items[0].Title)
 
-	time.Sleep(3200 * time.Millisecond)
-
-	t.Log("5/5 Live OAI-PMH ListSets...")
+	t.Log("7/7 Live OAI-PMH ListSets...")
 	setsRes, err := c.Sets(ctx, SetsOptions{})
 	if err != nil {
 		t.Fatalf("live Sets failed: %v", err)

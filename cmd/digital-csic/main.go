@@ -57,7 +57,7 @@ func main() {
 	if envURL, envSet := os.LookupEnv("DIGITAL_CSIC_BASE_URL"); envSet {
 		validated, err := csic.ValidateLoopbackBaseURL(envURL)
 		if err != nil {
-			os.Exit(cli.WriteError(os.Stderr, cli.EffectiveHumanFlag(os.Args[1:]), err))
+			os.Exit(cli.WriteError(ctx, os.Stderr, cli.EffectiveHumanFlag(os.Args[1:]), err))
 		}
 		opts = append(opts, csic.WithBaseURL(validated))
 	}

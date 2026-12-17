@@ -127,8 +127,8 @@ func formatOptBool(v *bool) string {
 func renderSearchHuman(ctx context.Context, w io.Writer, res *csic.SearchResult) error {
 	var buf bytes.Buffer
 	fmt.Fprintf(&buf, "Digital.CSIC OpenSearch — query: %q\n", sanitizeText(res.Query))
-	fmt.Fprintf(&buf, "Returned %d entry(s) (requested limit: %d, rpp: %d, start: %d, total_results: %s)\n",
-		res.Returned, res.RequestedLimit, res.RequestedRPP, res.Start, formatOptInt(res.TotalResults))
+	fmt.Fprintf(&buf, "Returned %d entry(s) (upstream: %d, requested limit: %d, rpp: %d, start: %d, wire_start: %d, total_results: %s)\n",
+		res.Returned, res.UpstreamCount, res.RequestedLimit, res.RequestedRPP, res.Start, res.WireStart, formatOptInt(res.TotalResults))
 	for _, warn := range res.Warnings {
 		fmt.Fprintf(&buf, "Warning: %s\n", sanitizeText(warn))
 	}
@@ -240,8 +240,8 @@ func renderRecentHuman(ctx context.Context, w io.Writer, res *csic.RecentResult)
 
 func renderSetsHuman(ctx context.Context, w io.Writer, res *csic.SetsResult) error {
 	var buf bytes.Buffer
-	fmt.Fprintf(&buf, "Digital.CSIC OAI-PMH Sets — showing %d of %d in page (complete_list_size: %s, cursor: %s)\n",
-		res.Count, res.TotalInPage, formatOptInt(res.CompleteListSize), formatOptInt(res.Cursor))
+	fmt.Fprintf(&buf, "Digital.CSIC OAI-PMH Sets — showing %d of %d valid (%d received, complete_list_size: %s, cursor: %s)\n",
+		res.Count, res.TotalInPage, res.ReceivedInPage, formatOptInt(res.CompleteListSize), formatOptInt(res.Cursor))
 	for _, warn := range res.Warnings {
 		fmt.Fprintf(&buf, "Warning: %s\n", sanitizeText(warn))
 	}
@@ -265,8 +265,8 @@ func renderSetsHuman(ctx context.Context, w io.Writer, res *csic.SetsResult) err
 
 func renderHarvestHuman(ctx context.Context, w io.Writer, res *csic.HarvestResult) error {
 	var buf bytes.Buffer
-	fmt.Fprintf(&buf, "Digital.CSIC OAI-PMH Harvest — showing %d of %d in page (complete_list_size: %s, cursor: %s)\n",
-		res.Count, res.TotalInPage, formatOptInt(res.CompleteListSize), formatOptInt(res.Cursor))
+	fmt.Fprintf(&buf, "Digital.CSIC OAI-PMH Harvest — showing %d of %d valid (%d received, complete_list_size: %s, cursor: %s)\n",
+		res.Count, res.TotalInPage, res.ReceivedInPage, formatOptInt(res.CompleteListSize), formatOptInt(res.Cursor))
 	for _, warn := range res.Warnings {
 		fmt.Fprintf(&buf, "Warning: %s\n", sanitizeText(warn))
 	}

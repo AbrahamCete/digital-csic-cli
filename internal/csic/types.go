@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf8"
 )
 
 const (
@@ -35,11 +36,11 @@ const (
 	SourceSiteRSS    = "Digital.CSIC — Site Recent RSS 2.0 (digital.csic.es/feed/rss_2.0/site)"
 	SourceOAIPMH     = "Digital.CSIC — OAI-PMH 2.0 (digital.csic.es/dspace-oai/request)"
 
-	// OpenSearchQuirkNote documents Digital.CSIC's verified upstream OpenSearch pagination quirk.
-	OpenSearchQuirkNote = "Digital.CSIC OpenSearch uses 1-based start indexing (start=0 aliases start=1) and returns up to rpp-1 entries per request; the client requests rpp=limit+1 (capped at 100) and reports requested_limit, requested_rpp, and returned transparently."
+	// OpenSearchQuirkNote documents Digital.CSIC's observed OpenSearch pagination behavior honestly.
+	OpenSearchQuirkNote = "Logical start=1 maps to wire start=0 so the first hit is not dropped; subsequent start values (>1) are forwarded directly. Digital.CSIC OpenSearch may return short or overlapping pages; start, wire_start, start_index, requested_limit, requested_rpp, upstream_count, and returned are reported separately without auto-crawling."
 
-	// OAIPMHPageNote documents single-page harvesting behavior to respect robots.txt Crawl-delay: 3.
-	OAIPMHPageNote = "Returns a single bounded OAI-PMH page without auto-pagination to respect digital.csic.es robots.txt (Crawl-delay: 3); pass next_resumption_token in a subsequent call to fetch the next page."
+	// OAIPMHPageNote documents single-page harvesting behavior and per-process crawl pacing.
+	OAIPMHPageNote = "Returns a single bounded OAI-PMH page without auto-pagination; pass next_resumption_token in a subsequent call to fetch the next page. Within a single process (CLI/MCP/Client), outbound requests to the same origin are paced to at least 3s apart (robots.txt Crawl-delay: 3)."
 )
 
 // ValidMetadataPrefixes lists supported OAI-PMH metadata formats.
@@ -50,14 +51,15 @@ var ValidMetadataPrefixes = []string{
 
 var (
 	handlePathRe = regexp.MustCompile(`^10261/([1-9][0-9]{0,11})$`)
-	handleFindRe = regexp.MustCompile(`(?:^|[^0-9])(10261/[1-9][0-9]{0,11})(?:$|[^0-9])`)
-	doiFindRe    = regexp.MustCompile(`(?i)\b(10\.[0-9]{4,9}/[^\s"'<>]+)`)
+	doiStrictRe  = regexp.MustCompile(`^10\.[0-9]{4,9}/[^\s"'<>]+$`)
+	setSpecRe    = regexp.MustCompile(`^[A-Za-z0-9\-_\.!~*'()]+(:[A-Za-z0-9\-_\.!~*'()]+)*$`)
 )
 
 // SearchResult is the normalized JSON response for OpenSearch queries.
 type SearchResult struct {
 	Query          string        `json:"query"`
 	Start          int           `json:"start"`
+	WireStart      int           `json:"wire_start"`
 	RequestedLimit int           `json:"requested_limit"`
 	RequestedRPP   int           `json:"requested_rpp"`
 	RetrievedAt    string        `json:"retrieved_at"`
@@ -65,6 +67,7 @@ type SearchResult struct {
 	TotalResults   *int          `json:"total_results,omitempty"`
 	ItemsPerPage   *int          `json:"items_per_page,omitempty"`
 	StartIndex     *int          `json:"start_index,omitempty"`
+	UpstreamCount  int           `json:"upstream_count"`
 	Returned       int           `json:"returned"`
 	Entries        []SearchEntry `json:"entries"`
 	Notes          []string      `json:"notes,omitempty"`
@@ -161,6 +164,8 @@ type SetsResult struct {
 	Search              string   `json:"search,omitempty"`
 	CompleteListSize    *int     `json:"complete_list_size,omitempty"`
 	Cursor              *int     `json:"cursor,omitempty"`
+	ReceivedInPage      int      `json:"received_in_page"`
+	SkippedInvalid      int      `json:"skipped_invalid,omitempty"`
 	TotalInPage         int      `json:"total_in_page"`
 	Count               int      `json:"count"`
 	Sets                []Set    `json:"sets"`
@@ -187,6 +192,8 @@ type HarvestResult struct {
 	Until               string   `json:"until,omitempty"`
 	CompleteListSize    *int     `json:"complete_list_size,omitempty"`
 	Cursor              *int     `json:"cursor,omitempty"`
+	ReceivedInPage      int      `json:"received_in_page"`
+	SkippedMalformed    int      `json:"skipped_malformed,omitempty"`
 	TotalInPage         int      `json:"total_in_page"`
 	Count               int      `json:"count"`
 	Records             []Record `json:"records"`
@@ -290,15 +297,18 @@ func HasControlChars(s string) bool {
 
 // ValidateSearchOptions validates OpenSearch query options pre-I/O.
 func ValidateSearchOptions(opts SearchOptions) (SearchOptions, error) {
+	if !utf8.ValidString(opts.Query) {
+		return opts, &ValidationError{Message: "query must be valid UTF-8"}
+	}
+	if utf8.RuneCountInString(opts.Query) > 500 {
+		return opts, &ValidationError{Message: "query must not exceed 500 characters"}
+	}
+	if HasControlChars(opts.Query) {
+		return opts, &ValidationError{Message: "query must not contain control characters"}
+	}
 	q := strings.TrimSpace(opts.Query)
 	if q == "" {
 		return opts, &ValidationError{Message: "query must not be empty"}
-	}
-	if len(q) > 500 {
-		return opts, &ValidationError{Message: "query must not exceed 500 bytes"}
-	}
-	if HasControlChars(q) {
-		return opts, &ValidationError{Message: "query must not contain control characters"}
 	}
 	opts.Query = q
 
@@ -306,7 +316,7 @@ func ValidateSearchOptions(opts SearchOptions) (SearchOptions, error) {
 		opts.Start = 1
 	}
 	if opts.Start < 1 || opts.Start > 100000 {
-		return opts, &ValidationError{Message: "start must be an integer between 1 and 100000 (Digital.CSIC uses 1-based indexing; start=0 aliases start=1)"}
+		return opts, &ValidationError{Message: "start must be an integer between 1 and 100000 (logical 1-based offset; start=1 maps to wire start=0)"}
 	}
 
 	if opts.Limit == 0 {
@@ -322,16 +332,20 @@ func ValidateSearchOptions(opts SearchOptions) (SearchOptions, error) {
 // from short handle ("10261/1399"), hdl prefix ("hdl:10261/1399"), handle URL
 // ("http(s)://hdl.handle.net/10261/1399"), repository URL ("https://digital.csic.es/handle/10261/1399"),
 // or OAI-PMH identifier ("oai:digital.csic.es:10261/1399").
+// Error messages never echo raw URLs or potential credentials/tokens.
 func NormalizeRecordIdentifier(raw string) (string, string, error) {
+	if !utf8.ValidString(raw) {
+		return "", "", &ValidationError{Message: "record identifier must be valid UTF-8"}
+	}
+	if utf8.RuneCountInString(raw) > 256 || HasControlChars(raw) {
+		return "", "", &ValidationError{Message: "record identifier exceeds 256 characters or contains control characters"}
+	}
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return "", "", &ValidationError{Message: "record identifier must not be empty"}
 	}
-	if len(s) > 256 || HasControlChars(s) {
-		return "", "", &ValidationError{Message: "record identifier is invalid or contains control characters"}
-	}
 	if strings.ContainsAny(s, " \t\r\n?#\\") {
-		return "", "", &ValidationError{Message: fmt.Sprintf("invalid record identifier %q: must not contain whitespace, query, or fragment", raw)}
+		return "", "", &ValidationError{Message: "invalid record identifier: must not contain whitespace, query, fragment, or backslash"}
 	}
 
 	var candidate string
@@ -344,11 +358,11 @@ func NormalizeRecordIdentifier(raw string) (string, string, error) {
 	case strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://"):
 		u, err := url.Parse(s)
 		if err != nil || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
-			return "", "", &ValidationError{Message: fmt.Sprintf("invalid Digital.CSIC record URL %q", raw)}
+			return "", "", &ValidationError{Message: "invalid Digital.CSIC record URL: credentials, query parameters, and fragments are not permitted"}
 		}
 		host := strings.ToLower(u.Hostname())
 		if u.Port() != "" {
-			return "", "", &ValidationError{Message: fmt.Sprintf("invalid Digital.CSIC record URL %q: unexpected port", raw)}
+			return "", "", &ValidationError{Message: "invalid Digital.CSIC record URL: unexpected port"}
 		}
 		p := strings.TrimPrefix(u.Path, "/")
 		switch host {
@@ -356,24 +370,30 @@ func NormalizeRecordIdentifier(raw string) (string, string, error) {
 			candidate = p
 		case "digital.csic.es":
 			if !strings.HasPrefix(p, "handle/") {
-				return "", "", &ValidationError{Message: fmt.Sprintf("invalid Digital.CSIC record URL %q: expected /handle/10261/<id>", raw)}
+				return "", "", &ValidationError{Message: "invalid Digital.CSIC record URL: expected /handle/10261/<id>"}
 			}
 			candidate = strings.TrimPrefix(p, "handle/")
 		default:
-			return "", "", &ValidationError{Message: fmt.Sprintf("unsupported record URL host %q (expected hdl.handle.net or digital.csic.es)", host)}
+			return "", "", &ValidationError{Message: "unsupported record URL host (expected hdl.handle.net or digital.csic.es)"}
 		}
 	default:
 		candidate = s
 	}
 
 	if !handlePathRe.MatchString(candidate) {
-		return "", "", &ValidationError{Message: fmt.Sprintf("invalid Digital.CSIC identifier %q: expected handle 10261/<id>, handle URL, or oai:digital.csic.es:10261/<id>", raw)}
+		return "", "", &ValidationError{Message: "invalid Digital.CSIC identifier: expected handle 10261/<id>, handle URL, repository URL, or oai:digital.csic.es:10261/<id>"}
 	}
 	return candidate, "oai:digital.csic.es:" + candidate, nil
 }
 
 // ValidateMetadataPrefix validates the OAI-PMH metadataPrefix ("oai_dc" or "datacite").
 func ValidateMetadataPrefix(raw string) (string, error) {
+	if !utf8.ValidString(raw) {
+		return "", &ValidationError{Message: "metadata format must be valid UTF-8"}
+	}
+	if HasControlChars(raw) {
+		return "", &ValidationError{Message: "metadata format must not contain control characters"}
+	}
 	p := strings.TrimSpace(raw)
 	if p == "" {
 		return PrefixOAIDC, nil
@@ -382,7 +402,7 @@ func ValidateMetadataPrefix(raw string) (string, error) {
 	case PrefixOAIDC, PrefixDataCite:
 		return p, nil
 	default:
-		return "", &ValidationError{Message: fmt.Sprintf("invalid metadata format %q: supported formats are %s", raw, strings.Join(ValidMetadataPrefixes, ", "))}
+		return "", &ValidationError{Message: fmt.Sprintf("invalid metadata format: supported formats are %s", strings.Join(ValidMetadataPrefixes, ", "))}
 	}
 }
 
@@ -407,52 +427,57 @@ func ValidateRecentOptions(opts RecentOptions) (RecentOptions, error) {
 		return opts, &ValidationError{Message: "limit must be an integer between 0 and 500"}
 	}
 	if opts.Search != "" {
+		if !utf8.ValidString(opts.Search) {
+			return opts, &ValidationError{Message: "search must be valid UTF-8"}
+		}
+		if utf8.RuneCountInString(opts.Search) > 256 || HasControlChars(opts.Search) {
+			return opts, &ValidationError{Message: "search contains control characters or exceeds 256 characters"}
+		}
 		s := strings.TrimSpace(opts.Search)
 		if s == "" {
 			return opts, &ValidationError{Message: "search must not be blank"}
-		}
-		if len(s) > 256 || HasControlChars(s) {
-			return opts, &ValidationError{Message: "search contains invalid characters or exceeds 256 bytes"}
 		}
 		opts.Search = s
 	}
 	return opts, nil
 }
 
-// ValidateSetSpec validates an OAI-PMH setSpec value pre-I/O.
+// ValidateSetSpec validates an OAI-PMH 2.0 setSpec value against the OAI-PMH XSD setSpecType grammar pre-I/O.
 func ValidateSetSpec(raw string) (string, error) {
+	if !utf8.ValidString(raw) {
+		return "", &ValidationError{Message: "set must be valid UTF-8"}
+	}
+	if utf8.RuneCountInString(raw) > 128 {
+		return "", &ValidationError{Message: "set must not exceed 128 characters"}
+	}
+	if HasControlChars(raw) {
+		return "", &ValidationError{Message: "set must not contain control characters"}
+	}
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return "", &ValidationError{Message: "set must not be empty"}
 	}
-	if len(s) > 128 {
-		return "", &ValidationError{Message: "set must not exceed 128 bytes"}
-	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c <= 0x20 || c >= 0x7f || c == '?' || c == '&' || c == '#' || c == '\\' {
-			return "", &ValidationError{Message: fmt.Sprintf("invalid setSpec %q: must be printable ASCII without whitespace or query delimiters", raw)}
-		}
+	if !setSpecRe.MatchString(s) {
+		return "", &ValidationError{Message: "invalid setSpec: must consist of non-empty OAI-PMH segments ([A-Za-z0-9-_.!~*'()]) separated by single colons"}
 	}
 	return s, nil
 }
 
-// ValidateResumptionToken validates an OAI-PMH resumptionToken value pre-I/O.
+// ValidateResumptionToken validates an opaque OAI-PMH resumptionToken pre-I/O without mutating its value.
 func ValidateResumptionToken(raw string) (string, error) {
-	s := strings.TrimSpace(raw)
-	if s == "" {
+	if !utf8.ValidString(raw) {
+		return "", &ValidationError{Message: "resumption_token must be valid UTF-8"}
+	}
+	if strings.TrimSpace(raw) == "" {
 		return "", &ValidationError{Message: "resumption_token must not be empty"}
 	}
-	if len(s) > 512 {
-		return "", &ValidationError{Message: "resumption_token must not exceed 512 bytes"}
+	if utf8.RuneCountInString(raw) > 512 || len(raw) > 1024 {
+		return "", &ValidationError{Message: "resumption_token must not exceed 512 characters"}
 	}
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c <= 0x20 || c >= 0x7f {
-			return "", &ValidationError{Message: "resumption_token must contain printable ASCII without whitespace or control characters"}
-		}
+	if HasControlChars(raw) {
+		return "", &ValidationError{Message: "resumption_token must not contain control characters"}
 	}
-	return s, nil
+	return raw, nil
 }
 
 // ValidateSetsOptions validates OAI-PMH ListSets options pre-I/O.
@@ -465,12 +490,15 @@ func ValidateSetsOptions(opts SetsOptions) (SetsOptions, error) {
 		opts.ResumptionToken = tok
 	}
 	if opts.Search != "" {
+		if !utf8.ValidString(opts.Search) {
+			return opts, &ValidationError{Message: "search must be valid UTF-8"}
+		}
+		if utf8.RuneCountInString(opts.Search) > 256 || HasControlChars(opts.Search) {
+			return opts, &ValidationError{Message: "search contains control characters or exceeds 256 characters"}
+		}
 		s := strings.TrimSpace(opts.Search)
 		if s == "" {
 			return opts, &ValidationError{Message: "search must not be blank"}
-		}
-		if len(s) > 256 || HasControlChars(s) {
-			return opts, &ValidationError{Message: "search contains invalid characters or exceeds 256 bytes"}
 		}
 		opts.Search = s
 	}
@@ -479,22 +507,28 @@ func ValidateSetsOptions(opts SetsOptions) (SetsOptions, error) {
 
 // ValidateOAIDate validates strict OAI-PMH date (YYYY-MM-DD) or UTC timestamp (YYYY-MM-DDTHH:MM:SSZ).
 func ValidateOAIDate(raw, field string) (string, time.Time, bool, error) {
+	if !utf8.ValidString(raw) {
+		return "", time.Time{}, false, &ValidationError{Message: fmt.Sprintf("%s must be valid UTF-8", field)}
+	}
+	if utf8.RuneCountInString(raw) > 20 || HasControlChars(raw) {
+		return "", time.Time{}, false, &ValidationError{Message: fmt.Sprintf("invalid %s: expected YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ", field)}
+	}
 	s := strings.TrimSpace(raw)
 	if len(s) == 10 {
 		t, err := time.Parse("2006-01-02", s)
 		if err != nil || t.Format("2006-01-02") != s {
-			return "", time.Time{}, false, &ValidationError{Message: fmt.Sprintf("invalid %s %q: expected valid YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ", field, raw)}
+			return "", time.Time{}, false, &ValidationError{Message: fmt.Sprintf("invalid %s: expected valid YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ", field)}
 		}
 		return s, t.UTC(), false, nil
 	}
 	if len(s) == 20 && strings.HasSuffix(s, "Z") {
 		t, err := time.Parse("2006-01-02T15:04:05Z", s)
 		if err != nil || t.UTC().Format("2006-01-02T15:04:05Z") != s {
-			return "", time.Time{}, false, &ValidationError{Message: fmt.Sprintf("invalid %s %q: expected valid YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ", field, raw)}
+			return "", time.Time{}, false, &ValidationError{Message: fmt.Sprintf("invalid %s: expected valid YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ", field)}
 		}
 		return s, t.UTC(), true, nil
 	}
-	return "", time.Time{}, false, &ValidationError{Message: fmt.Sprintf("invalid %s %q: expected YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ", field, raw)}
+	return "", time.Time{}, false, &ValidationError{Message: fmt.Sprintf("invalid %s: expected YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ", field)}
 }
 
 // ValidateHarvestOptions validates OAI-PMH ListRecords options pre-I/O, enforcing OAI-PMH 2.0
@@ -503,7 +537,7 @@ func ValidateHarvestOptions(opts HarvestOptions) (HarvestOptions, error) {
 	if opts.Limit < 0 || opts.Limit > 100 {
 		return opts, &ValidationError{Message: "limit must be an integer between 0 and 100"}
 	}
-	if strings.TrimSpace(opts.ResumptionToken) != "" {
+	if opts.ResumptionToken != "" {
 		if opts.MetadataPrefixExplicit || strings.TrimSpace(opts.Set) != "" || strings.TrimSpace(opts.From) != "" || strings.TrimSpace(opts.Until) != "" {
 			return opts, &ValidationError{Message: "resumption_token is exclusive in OAI-PMH 2.0 and cannot be combined with format, set, from, or until"}
 		}
@@ -522,7 +556,7 @@ func ValidateHarvestOptions(opts HarvestOptions) (HarvestOptions, error) {
 	}
 	opts.MetadataPrefix = prefix
 
-	if strings.TrimSpace(opts.Set) != "" {
+	if opts.Set != "" {
 		spec, err := ValidateSetSpec(opts.Set)
 		if err != nil {
 			return opts, err
@@ -532,7 +566,7 @@ func ValidateHarvestOptions(opts HarvestOptions) (HarvestOptions, error) {
 
 	var fromTime, untilTime time.Time
 	var fromDT, untilDT bool
-	if strings.TrimSpace(opts.From) != "" {
+	if opts.From != "" {
 		norm, t, isDT, err := ValidateOAIDate(opts.From, "from")
 		if err != nil {
 			return opts, err
@@ -541,7 +575,7 @@ func ValidateHarvestOptions(opts HarvestOptions) (HarvestOptions, error) {
 		fromTime = t
 		fromDT = isDT
 	}
-	if strings.TrimSpace(opts.Until) != "" {
+	if opts.Until != "" {
 		norm, t, isDT, err := ValidateOAIDate(opts.Until, "until")
 		if err != nil {
 			return opts, err
@@ -561,43 +595,167 @@ func ValidateHarvestOptions(opts HarvestOptions) (HarvestOptions, error) {
 	return opts, nil
 }
 
-// ExtractHandle extracts a canonical Digital.CSIC handle ("10261/<id>") if present.
+// ExtractHandle extracts a canonical Digital.CSIC handle ("10261/<id>") ONLY from recognized
+// Digital.CSIC identifier forms (bare handle, hdl:, oai:digital.csic.es:, hdl.handle.net URL,
+// or digital.csic.es/handle/ URL). It never manufactures handles from arbitrary substrings or
+// foreign OAI authorities.
 func ExtractHandle(raw string) string {
 	s := strings.TrimSpace(raw)
-	if s == "" {
+	if s == "" || len(s) > 256 || HasControlChars(s) {
 		return ""
 	}
-	if m := handleFindRe.FindStringSubmatch(s); len(m) == 2 {
-		return m[1]
+	if strings.ContainsAny(s, " \t\r\n?#\\") {
+		return ""
 	}
-	return ""
+	lower := strings.ToLower(s)
+	var candidate string
+	switch {
+	case strings.HasPrefix(lower, "oai:"):
+		if !strings.HasPrefix(lower, "oai:digital.csic.es:") {
+			return ""
+		}
+		candidate = s[len("oai:digital.csic.es:"):]
+	case strings.HasPrefix(lower, "hdl:"):
+		candidate = s[len("hdl:"):]
+	case strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://"):
+		u, err := url.Parse(s)
+		if err != nil || u.User != nil || u.Port() != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+			return ""
+		}
+		host := strings.ToLower(u.Hostname())
+		p := strings.TrimPrefix(u.Path, "/")
+		switch host {
+		case "hdl.handle.net":
+			candidate = p
+		case "digital.csic.es":
+			if !strings.HasPrefix(p, "handle/") {
+				return ""
+			}
+			candidate = strings.TrimPrefix(p, "handle/")
+		default:
+			return ""
+		}
+	default:
+		candidate = s
+	}
+	if !handlePathRe.MatchString(candidate) {
+		return ""
+	}
+	return candidate
 }
 
-// ExtractDOI extracts a normalized DOI ("10.xxxx/...") from a DOI string or doi.org URL.
-// It also flags Crossref Funder Registry DOIs (10.13039/...) so they do not shadow work DOIs.
+// isForeignOAIIdentifier reports whether raw is an OAI identifier belonging to an authority
+// other than digital.csic.es.
+func isForeignOAIIdentifier(raw string) bool {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	return strings.HasPrefix(s, "oai:") && !strings.HasPrefix(s, "oai:digital.csic.es:")
+}
+
+// ExtractDOI extracts a normalized DOI ("10.xxxx/...") ONLY from canonical standalone DOI forms:
+// bare DOI, doi:/urn:doi:/info:doi/ prefixes, or canonical http(s)://(dx.)?doi.org/<doi> URLs.
+// Citations, unrelated publisher/printer URLs with query strings, and empty suffixes are rejected.
+// Balanced parentheses/brackets/braces are preserved, and Crossref Funder Registry DOIs (10.13039/...)
+// are flagged separately.
 func ExtractDOI(raw string) (string, bool) {
 	s := strings.TrimSpace(raw)
-	if s == "" {
+	if s == "" || HasControlChars(s) {
 		return "", false
 	}
-	m := doiFindRe.FindStringSubmatch(s)
-	if len(m) != 2 {
+	// Reject multiline or multi-word prose/citations; allow optional single space right after "doi:".
+	lower := strings.ToLower(s)
+	var candidate string
+	switch {
+	case strings.HasPrefix(lower, "doi:"):
+		candidate = strings.TrimSpace(s[len("doi:"):])
+	case strings.HasPrefix(lower, "urn:doi:"):
+		candidate = strings.TrimSpace(s[len("urn:doi:"):])
+	case strings.HasPrefix(lower, "info:doi/"):
+		candidate = strings.TrimSpace(s[len("info:doi/"):])
+	case strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://"):
+		if strings.ContainsAny(s, " \t\r\n") {
+			return "", false
+		}
+		u, err := url.Parse(s)
+		if err != nil || u.User != nil || u.Port() != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+			return "", false
+		}
+		host := strings.ToLower(u.Hostname())
+		if host != "doi.org" && host != "dx.doi.org" {
+			return "", false
+		}
+		candidate = strings.TrimPrefix(u.Path, "/")
+	default:
+		candidate = s
+	}
+
+	if candidate == "" || strings.ContainsAny(candidate, " \t\r\n?#") {
 		return "", false
 	}
-	doi := strings.TrimRight(m[1], ".,;)]}")
-	if doi == "" {
+	doi := trimUnmatchedDOITrailingPunct(candidate)
+	if !doiStrictRe.MatchString(doi) {
+		return "", false
+	}
+	slash := strings.IndexByte(doi, '/')
+	if slash < 0 || slash+1 >= len(doi) {
+		return "", false
+	}
+	suffix := doi[slash+1:]
+	if !hasAlnum(suffix) {
 		return "", false
 	}
 	isFunder := strings.HasPrefix(strings.ToLower(doi), "10.13039/")
 	return doi, isFunder
 }
 
-// FoldLatinSearch normalizes common Spanish/Latin-1/Extended-A diacritics to ASCII lowercase
-// for accent-insensitive client-side filtering.
+func trimUnmatchedDOITrailingPunct(s string) string {
+	for len(s) > 0 {
+		last := s[len(s)-1]
+		switch last {
+		case '.', ',', ';':
+			s = s[:len(s)-1]
+		case ')':
+			if strings.Count(s, ")") > strings.Count(s, "(") {
+				s = s[:len(s)-1]
+				continue
+			}
+			return s
+		case ']':
+			if strings.Count(s, "]") > strings.Count(s, "[") {
+				s = s[:len(s)-1]
+				continue
+			}
+			return s
+		case '}':
+			if strings.Count(s, "}") > strings.Count(s, "{") {
+				s = s[:len(s)-1]
+				continue
+			}
+			return s
+		default:
+			return s
+		}
+	}
+	return s
+}
+
+func hasAlnum(s string) bool {
+	for _, r := range s {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			return true
+		}
+	}
+	return false
+}
+
+// FoldLatinSearch normalizes common Spanish/Latin precomposed and decomposed diacritics
+// (including NFD combining marks U+0300..U+036F) to ASCII lowercase for accent-insensitive filtering.
 func FoldLatinSearch(s string) string {
 	var b strings.Builder
 	b.Grow(len(s))
 	for _, r := range strings.ToLower(s) {
+		if r >= 0x0300 && r <= 0x036f {
+			continue
+		}
 		switch r {
 		case 'á', 'à', 'ä', 'â', 'ã', 'å':
 			b.WriteByte('a')
@@ -627,8 +785,11 @@ func FoldLatinSearch(s string) string {
 }
 
 // ParseStrictBase10Int parses a strict base-10 integer (rejecting octal leading zeros,
-// hex prefixes, underscores, and leading '+').
+// hex prefixes, underscores, and leading '+'). Error messages do not echo raw input.
 func ParseStrictBase10Int(raw string) (int, error) {
+	if !utf8.ValidString(raw) {
+		return 0, fmt.Errorf("invalid base-10 integer")
+	}
 	s := strings.TrimSpace(raw)
 	if len(s) == 0 || len(s) > 20 {
 		return 0, fmt.Errorf("invalid base-10 integer")
@@ -641,11 +802,11 @@ func ParseStrictBase10Int(raw string) (int, error) {
 		}
 	}
 	if s[i] == '0' && len(s) > i+1 {
-		return 0, fmt.Errorf("leading zeros are not allowed in integer %q", raw)
+		return 0, fmt.Errorf("leading zeros are not allowed in integer")
 	}
 	for j := i; j < len(s); j++ {
 		if s[j] < '0' || s[j] > '9' {
-			return 0, fmt.Errorf("invalid base-10 integer %q", raw)
+			return 0, fmt.Errorf("invalid base-10 integer")
 		}
 	}
 	v, err := strconv.ParseInt(s, 10, 64)

@@ -90,7 +90,7 @@ func TestMCPHandshakeToolsListAndAllFiveTools(t *testing.T) {
 	}, "")
 
 	var out bytes.Buffer
-	client := csic.NewClient(csic.WithBaseURL(srv.URL), csic.WithRetryDelay(0))
+	client := csic.NewClient(csic.WithBaseURL(srv.URL), csic.WithRetryDelay(0), csic.WithMinInterval(0))
 	if err := ServeStdio(context.Background(), client, "v0.1.0", strings.NewReader(input), &out); err != nil {
 		t.Fatalf("ServeStdio error: %v", err)
 	}
@@ -172,7 +172,7 @@ func TestMCPHardeningDuplicateKeysSurrogatesAndValidation(t *testing.T) {
 	}, "")
 
 	var out bytes.Buffer
-	client := csic.NewClient(csic.WithBaseURL(srv.URL), csic.WithRetryDelay(0))
+	client := csic.NewClient(csic.WithBaseURL(srv.URL), csic.WithRetryDelay(0), csic.WithMinInterval(0))
 	if err := ServeStdio(context.Background(), client, "v0.1.0", strings.NewReader(input), &out); err != nil {
 		t.Fatalf("ServeStdio error: %v", err)
 	}
@@ -196,7 +196,7 @@ func TestMCPInflightIDCollisionTimeoutAndCancellation(t *testing.T) {
 	var outMu sync.Mutex
 	safeOut := &lockedWriter{w: &out, mu: &outMu}
 
-	client := csic.NewClient(csic.WithBaseURL(srv.URL), csic.WithRetryDelay(0))
+	client := csic.NewClient(csic.WithBaseURL(srv.URL), csic.WithRetryDelay(0), csic.WithMinInterval(0))
 	done := make(chan error, 1)
 	go func() {
 		done <- serveStdio(context.Background(), client, "v0.1.0", pr, safeOut, serveOptions{

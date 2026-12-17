@@ -132,6 +132,52 @@ func TestMainSIGPIPEExitsOneAndSIGTERMUnblocksStalledStdout(t *testing.T) {
 			t.Fatal("CLI process hung on SIGTERM while stdout pipe was full and unread")
 		}
 	})
+
+	t.Run("SIGTERM terminates CLI promptly when stderr pipe is already full and unread", func(t *testing.T) {
+		pr, pw, err := os.Pipe()
+		if err != nil {
+			t.Fatalf("os.Pipe: %v", err)
+		}
+		defer pr.Close()
+
+		// Note: calling pw.Fd() puts the fd into blocking mode, so grab fd once BEFORE SetNonblock.
+		fd := int(pw.Fd())
+		if err := syscall.SetNonblock(fd, true); err != nil {
+			_ = pw.Close()
+			t.Fatalf("SetNonblock: %v", err)
+		}
+		chunk := bytes.Repeat([]byte("X"), 4096)
+		for {
+			_, werr := syscall.Write(fd, chunk)
+			if werr != nil {
+				break
+			}
+		}
+		if err := syscall.SetNonblock(fd, false); err != nil {
+			_ = pw.Close()
+			t.Fatalf("SetNonblock(false): %v", err)
+		}
+
+		cmd := exec.Command(bin, "unknowncmd")
+		cmd.Stderr = pw
+		if err := cmd.Start(); err != nil {
+			_ = pw.Close()
+			t.Fatalf("cmd.Start: %v", err)
+		}
+		_ = pw.Close()
+
+		time.Sleep(100 * time.Millisecond)
+		_ = cmd.Process.Signal(syscall.SIGTERM)
+
+		done := make(chan error, 1)
+		go func() { done <- cmd.Wait() }()
+		select {
+		case <-done:
+		case <-time.After(1500 * time.Millisecond):
+			_ = cmd.Process.Kill()
+			t.Fatal("CLI process hung on SIGTERM while stderr pipe was full and unread")
+		}
+	})
 }
 
 func errorAsExit(err error, target **exec.ExitError) bool {

@@ -18,6 +18,8 @@ const (
 	ExitUpstream = 1
 	ExitUsage    = 2
 	ExitNotFound = 3
+
+	maxDiagnosticMessageRunes = 512
 )
 
 type cliErrorEnvelope struct {
@@ -31,27 +33,41 @@ type cliErrorBody struct {
 	RetryAfter string `json:"retry_after,omitempty"`
 }
 
-// WriteError emits a classified error in JSON or human mode and returns the stable exit code.
-func WriteError(stderr io.Writer, human bool, err error) int {
-	return writeError(stderr, human, err)
+// WriteError emits a bounded, classified error in JSON or human mode with context cancellation
+// awareness (so a full stderr pipe never defeats SIGTERM/SIGINT) and returns the stable exit code.
+func WriteError(ctx context.Context, stderr io.Writer, human bool, err error) int {
+	return writeError(ctx, stderr, human, err)
 }
 
-func writeError(stderr io.Writer, human bool, err error) int {
+func writeError(ctx context.Context, stderr io.Writer, human bool, err error) int {
 	code, body := classifyError(err)
+	body.Message = capDiagnosticMessage(body.Message, maxDiagnosticMessageRunes)
+
+	var payload []byte
 	if human {
 		var buf bytes.Buffer
 		fmt.Fprintf(&buf, "Error: %s\n", sanitizeText(body.Message))
-		_, _ = stderr.Write(buf.Bytes())
-		return code
+		payload = buf.Bytes()
+	} else {
+		var buf bytes.Buffer
+		enc := json.NewEncoder(&buf)
+		enc.SetEscapeHTML(false)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(cliErrorEnvelope{Error: body})
+		payload = escapeJSONDisplayControls(buf.Bytes())
 	}
-
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	enc.SetIndent("", "  ")
-	_ = enc.Encode(cliErrorEnvelope{Error: body})
-	_, _ = stderr.Write(escapeJSONDisplayControls(buf.Bytes()))
+	// Never recursively report stderr write errors back to stderr.
+	_ = writeContext(ctx, stderr, payload)
 	return code
+}
+
+func capDiagnosticMessage(msg string, maxRunes int) string {
+	s := strings.TrimSpace(msg)
+	if utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	r := []rune(s)
+	return string(r[:maxRunes]) + "..."
 }
 
 func escapeJSONDisplayControls(raw []byte) []byte {

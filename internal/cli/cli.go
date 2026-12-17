@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/AbrahamCete/digital-csic-cli/internal/csic"
 )
@@ -35,9 +36,15 @@ func (a *App) Run(ctx context.Context, args []string) int {
 
 	if len(args) == 0 {
 		if err := writeUsage(ctx, a.Stdout); err != nil {
-			return writeError(a.Stderr, false, err)
+			return writeError(ctx, a.Stderr, false, err)
 		}
 		return ExitOK
+	}
+
+	for _, arg := range args {
+		if !utf8.ValidString(arg) {
+			return writeError(ctx, a.Stderr, EffectiveHumanFlag(args), &csic.ValidationError{Message: "command arguments must be valid UTF-8"})
+		}
 	}
 
 	cmd := args[0]
@@ -46,10 +53,10 @@ func (a *App) Run(ctx context.Context, args []string) int {
 	switch cmd {
 	case "-h", "--help":
 		if len(rest) > 0 {
-			return writeError(a.Stderr, EffectiveHumanFlag(rest), &csic.ValidationError{Message: fmt.Sprintf("unexpected argument %q for %s", rest[0], cmd)})
+			return writeError(ctx, a.Stderr, EffectiveHumanFlag(rest), &csic.ValidationError{Message: fmt.Sprintf("unexpected argument for %s", cmd)})
 		}
 		if err := writeUsage(ctx, a.Stdout); err != nil {
-			return writeError(a.Stderr, false, err)
+			return writeError(ctx, a.Stderr, false, err)
 		}
 		return ExitOK
 	case "help":
@@ -69,29 +76,29 @@ func (a *App) Run(ctx context.Context, args []string) int {
 	case "mcp":
 		return a.runMCP(ctx, rest)
 	default:
-		return writeError(a.Stderr, EffectiveHumanFlag(args), &csic.ValidationError{Message: fmt.Sprintf("unknown command %q (run 'digital-csic help' for usage)", cmd)})
+		return writeError(ctx, a.Stderr, EffectiveHumanFlag(args), &csic.ValidationError{Message: "unknown command (run 'digital-csic help' for usage)"})
 	}
 }
 
 func (a *App) runHelp(ctx context.Context, args []string) int {
 	if len(args) == 0 {
 		if err := writeUsage(ctx, a.Stdout); err != nil {
-			return writeError(a.Stderr, false, err)
+			return writeError(ctx, a.Stderr, false, err)
 		}
 		return ExitOK
 	}
 	if len(args) > 1 {
-		return writeError(a.Stderr, EffectiveHumanFlag(args), &csic.ValidationError{Message: "help accepts at most one command name"})
+		return writeError(ctx, a.Stderr, EffectiveHumanFlag(args), &csic.ValidationError{Message: "help accepts at most one command name"})
 	}
 	if strings.HasPrefix(args[0], "-") {
-		return writeError(a.Stderr, EffectiveHumanFlag(args), &csic.ValidationError{Message: fmt.Sprintf("unknown flag %q for help", args[0])})
+		return writeError(ctx, a.Stderr, EffectiveHumanFlag(args), &csic.ValidationError{Message: "unknown flag for help"})
 	}
 	text, ok := commandHelpText(args[0])
 	if !ok {
-		return writeError(a.Stderr, false, &csic.ValidationError{Message: fmt.Sprintf("unknown help topic %q", args[0])})
+		return writeError(ctx, a.Stderr, false, &csic.ValidationError{Message: "unknown help topic"})
 	}
 	if err := writeContext(ctx, a.Stdout, []byte(text)); err != nil {
-		return writeError(a.Stderr, false, err)
+		return writeError(ctx, a.Stderr, false, err)
 	}
 	return ExitOK
 }
@@ -103,33 +110,33 @@ func (a *App) runVersion(ctx context.Context, args []string) int {
 	fs.BoolVar(&human, "human", false, "human-readable output")
 	pos, err := parseFlags(fs, args, map[string]bool{"--human": true, "-human": true}, nil, nil)
 	if err != nil {
-		return writeError(a.Stderr, humanHint, err)
+		return writeError(ctx, a.Stderr, humanHint, err)
 	}
 	if len(pos) > 0 {
-		return writeError(a.Stderr, human, &csic.ValidationError{Message: fmt.Sprintf("unexpected argument %q", pos[0])})
+		return writeError(ctx, a.Stderr, human, &csic.ValidationError{Message: "version does not accept positional arguments"})
 	}
 	if human {
 		line := fmt.Sprintf("digital-csic-cli %s\n", sanitizeText(a.Version))
 		if err := writeContext(ctx, a.Stdout, []byte(line)); err != nil {
-			return writeError(a.Stderr, true, err)
+			return writeError(ctx, a.Stderr, true, err)
 		}
 		return ExitOK
 	}
 	if err := writeJSON(ctx, a.Stdout, map[string]string{"name": "digital-csic-cli", "version": a.Version}); err != nil {
-		return writeError(a.Stderr, false, err)
+		return writeError(ctx, a.Stderr, false, err)
 	}
 	return ExitOK
 }
 
 func (a *App) runMCP(ctx context.Context, args []string) int {
 	if len(args) > 0 {
-		return writeError(a.Stderr, EffectiveHumanFlag(args), &csic.ValidationError{Message: fmt.Sprintf("mcp does not accept arguments (got %q)", args[0])})
+		return writeError(ctx, a.Stderr, EffectiveHumanFlag(args), &csic.ValidationError{Message: "mcp does not accept arguments"})
 	}
 	if a.RunMCP == nil {
-		return writeError(a.Stderr, false, fmt.Errorf("MCP server runner is not configured"))
+		return writeError(ctx, a.Stderr, false, fmt.Errorf("MCP server runner is not configured"))
 	}
 	if err := a.RunMCP(ctx, a.Client, a.Stdin, a.Stdout); err != nil {
-		return writeError(a.Stderr, false, err)
+		return writeError(ctx, a.Stderr, false, err)
 	}
 	return ExitOK
 }
@@ -143,7 +150,7 @@ func (a *App) runSearch(ctx context.Context, args []string) int {
 		human    bool
 		timeout  time.Duration
 	)
-	fs.StringVar(&startRaw, "start", "1", "1-based start offset")
+	fs.StringVar(&startRaw, "start", "1", "1-based start offset (start=1 maps to wire start=0)")
 	fs.StringVar(&limitRaw, "limit", "10", "maximum entries to return (1..100)")
 	fs.BoolVar(&human, "human", false, "human-readable output")
 	fs.DurationVar(&timeout, "timeout", defaultCommandTimeout, "request timeout")
@@ -158,21 +165,21 @@ func (a *App) runSearch(ctx context.Context, args []string) int {
 
 	pos, err := parseFlags(fs, args, boolFlags, valFlags, nonEmptyFlags)
 	if err != nil {
-		return writeError(a.Stderr, humanHint, err)
+		return writeError(ctx, a.Stderr, humanHint, err)
 	}
 	if timeout <= 0 {
-		return writeError(a.Stderr, human, &csic.ValidationError{Message: "--timeout must be greater than 0"})
+		return writeError(ctx, a.Stderr, human, &csic.ValidationError{Message: "--timeout must be greater than 0"})
 	}
 	if len(pos) != 1 {
-		return writeError(a.Stderr, human, &csic.ValidationError{Message: "search requires exactly one <query> argument"})
+		return writeError(ctx, a.Stderr, human, &csic.ValidationError{Message: "search requires exactly one <query> argument"})
 	}
 	start, err := csic.ParseStrictBase10Int(startRaw)
 	if err != nil || start < 1 {
-		return writeError(a.Stderr, human, &csic.ValidationError{Message: fmt.Sprintf("invalid --start %q: must be a base-10 integer >= 1 (Digital.CSIC uses 1-based indexing)", startRaw)})
+		return writeError(ctx, a.Stderr, human, &csic.ValidationError{Message: "invalid --start: must be a base-10 integer between 1 and 100000 (logical 1-based offset; start=1 maps to wire start=0)"})
 	}
 	limit, err := csic.ParseStrictBase10Int(limitRaw)
 	if err != nil || limit < 1 {
-		return writeError(a.Stderr, human, &csic.ValidationError{Message: fmt.Sprintf("invalid --limit %q: must be a base-10 integer between 1 and 100", limitRaw)})
+		return writeError(ctx, a.Stderr, human, &csic.ValidationError{Message: "invalid --limit: must be a base-10 integer between 1 and 100"})
 	}
 
 	opts := csic.SearchOptions{
@@ -181,23 +188,23 @@ func (a *App) runSearch(ctx context.Context, args []string) int {
 		Limit: limit,
 	}
 	if _, err := csic.ValidateSearchOptions(opts); err != nil {
-		return writeError(a.Stderr, human, err)
+		return writeError(ctx, a.Stderr, human, err)
 	}
 
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	res, err := a.Client.Search(reqCtx, opts)
 	if err != nil {
-		return writeError(a.Stderr, human, err)
+		return writeError(ctx, a.Stderr, human, err)
 	}
 	if human {
 		if err := renderSearchHuman(ctx, a.Stdout, res); err != nil {
-			return writeError(a.Stderr, true, err)
+			return writeError(ctx, a.Stderr, true, err)
 		}
 		return ExitOK
 	}
 	if err := writeJSON(ctx, a.Stdout, res); err != nil {
-		return writeError(a.Stderr, false, err)
+		return writeError(ctx, a.Stderr, false, err)
 	}
 	return ExitOK
 }
@@ -223,13 +230,13 @@ func (a *App) runRecord(ctx context.Context, args []string) int {
 
 	pos, err := parseFlags(fs, args, boolFlags, valFlags, nonEmptyFlags)
 	if err != nil {
-		return writeError(a.Stderr, humanHint, err)
+		return writeError(ctx, a.Stderr, humanHint, err)
 	}
 	if timeout <= 0 {
-		return writeError(a.Stderr, human, &csic.ValidationError{Message: "--timeout must be greater than 0"})
+		return writeError(ctx, a.Stderr, human, &csic.ValidationError{Message: "--timeout must be greater than 0"})
 	}
 	if len(pos) != 1 {
-		return writeError(a.Stderr, human, &csic.ValidationError{Message: "record requires exactly one <handle-or-oai-id> argument (e.g. 10261/1399)"})
+		return writeError(ctx, a.Stderr, human, &csic.ValidationError{Message: "record requires exactly one <handle-or-oai-id> argument (e.g. 10261/1399)"})
 	}
 
 	opts := csic.RecordOptions{
@@ -237,23 +244,23 @@ func (a *App) runRecord(ctx context.Context, args []string) int {
 		MetadataPrefix: format,
 	}
 	if _, _, _, err := csic.ValidateRecordOptions(opts); err != nil {
-		return writeError(a.Stderr, human, err)
+		return writeError(ctx, a.Stderr, human, err)
 	}
 
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	res, err := a.Client.Record(reqCtx, opts)
 	if err != nil {
-		return writeError(a.Stderr, human, err)
+		return writeError(ctx, a.Stderr, human, err)
 	}
 	if human {
 		if err := renderRecordHuman(ctx, a.Stdout, res); err != nil {
-			return writeError(a.Stderr, true, err)
+			return writeError(ctx, a.Stderr, true, err)
 		}
 		return ExitOK
 	}
 	if err := writeJSON(ctx, a.Stdout, res); err != nil {
-		return writeError(a.Stderr, false, err)
+		return writeError(ctx, a.Stderr, false, err)
 	}
 	return ExitOK
 }
@@ -282,17 +289,17 @@ func (a *App) runRecent(ctx context.Context, args []string) int {
 
 	pos, err := parseFlags(fs, args, boolFlags, valFlags, nonEmptyFlags)
 	if err != nil {
-		return writeError(a.Stderr, humanHint, err)
+		return writeError(ctx, a.Stderr, humanHint, err)
 	}
 	if timeout <= 0 {
-		return writeError(a.Stderr, human, &csic.ValidationError{Message: "--timeout must be greater than 0"})
+		return writeError(ctx, a.Stderr, human, &csic.ValidationError{Message: "--timeout must be greater than 0"})
 	}
 	if len(pos) > 0 {
-		return writeError(a.Stderr, human, &csic.ValidationError{Message: fmt.Sprintf("recent does not accept positional arguments (got %q)", pos[0])})
+		return writeError(ctx, a.Stderr, human, &csic.ValidationError{Message: "recent does not accept positional arguments"})
 	}
 	limit, err := csic.ParseStrictBase10Int(limitRaw)
 	if err != nil {
-		return writeError(a.Stderr, human, &csic.ValidationError{Message: fmt.Sprintf("invalid --limit %q: must be a base-10 integer", limitRaw)})
+		return writeError(ctx, a.Stderr, human, &csic.ValidationError{Message: "invalid --limit: must be a base-10 integer between 0 and 500"})
 	}
 
 	opts := csic.RecentOptions{
@@ -300,23 +307,23 @@ func (a *App) runRecent(ctx context.Context, args []string) int {
 		Limit:  limit,
 	}
 	if _, err := csic.ValidateRecentOptions(opts); err != nil {
-		return writeError(a.Stderr, human, err)
+		return writeError(ctx, a.Stderr, human, err)
 	}
 
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	res, err := a.Client.Recent(reqCtx, opts)
 	if err != nil {
-		return writeError(a.Stderr, human, err)
+		return writeError(ctx, a.Stderr, human, err)
 	}
 	if human {
 		if err := renderRecentHuman(ctx, a.Stdout, res); err != nil {
-			return writeError(a.Stderr, true, err)
+			return writeError(ctx, a.Stderr, true, err)
 		}
 		return ExitOK
 	}
 	if err := writeJSON(ctx, a.Stdout, res); err != nil {
-		return writeError(a.Stderr, false, err)
+		return writeError(ctx, a.Stderr, false, err)
 	}
 	return ExitOK
 }
@@ -345,13 +352,13 @@ func (a *App) runSets(ctx context.Context, args []string) int {
 
 	pos, err := parseFlags(fs, args, boolFlags, valFlags, nonEmptyFlags)
 	if err != nil {
-		return writeError(a.Stderr, humanHint, err)
+		return writeError(ctx, a.Stderr, humanHint, err)
 	}
 	if timeout <= 0 {
-		return writeError(a.Stderr, human, &csic.ValidationError{Message: "--timeout must be greater than 0"})
+		return writeError(ctx, a.Stderr, human, &csic.ValidationError{Message: "--timeout must be greater than 0"})
 	}
 	if len(pos) > 0 {
-		return writeError(a.Stderr, human, &csic.ValidationError{Message: fmt.Sprintf("sets does not accept positional arguments (got %q)", pos[0])})
+		return writeError(ctx, a.Stderr, human, &csic.ValidationError{Message: "sets does not accept positional arguments"})
 	}
 
 	opts := csic.SetsOptions{
@@ -359,23 +366,23 @@ func (a *App) runSets(ctx context.Context, args []string) int {
 		Search:          search,
 	}
 	if _, err := csic.ValidateSetsOptions(opts); err != nil {
-		return writeError(a.Stderr, human, err)
+		return writeError(ctx, a.Stderr, human, err)
 	}
 
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	res, err := a.Client.Sets(reqCtx, opts)
 	if err != nil {
-		return writeError(a.Stderr, human, err)
+		return writeError(ctx, a.Stderr, human, err)
 	}
 	if human {
 		if err := renderSetsHuman(ctx, a.Stdout, res); err != nil {
-			return writeError(a.Stderr, true, err)
+			return writeError(ctx, a.Stderr, true, err)
 		}
 		return ExitOK
 	}
 	if err := writeJSON(ctx, a.Stdout, res); err != nil {
-		return writeError(a.Stderr, false, err)
+		return writeError(ctx, a.Stderr, false, err)
 	}
 	return ExitOK
 }
@@ -419,17 +426,17 @@ func (a *App) runHarvest(ctx context.Context, args []string) int {
 
 	pos, err := parseFlags(fs, args, boolFlags, valFlags, nonEmptyFlags)
 	if err != nil {
-		return writeError(a.Stderr, humanHint, err)
+		return writeError(ctx, a.Stderr, humanHint, err)
 	}
 	if timeout <= 0 {
-		return writeError(a.Stderr, human, &csic.ValidationError{Message: "--timeout must be greater than 0"})
+		return writeError(ctx, a.Stderr, human, &csic.ValidationError{Message: "--timeout must be greater than 0"})
 	}
 	if len(pos) > 0 {
-		return writeError(a.Stderr, human, &csic.ValidationError{Message: fmt.Sprintf("harvest does not accept positional arguments (got %q)", pos[0])})
+		return writeError(ctx, a.Stderr, human, &csic.ValidationError{Message: "harvest does not accept positional arguments"})
 	}
 	limit, err := csic.ParseStrictBase10Int(limitRaw)
 	if err != nil {
-		return writeError(a.Stderr, human, &csic.ValidationError{Message: fmt.Sprintf("invalid --limit %q: must be a base-10 integer between 0 and 100", limitRaw)})
+		return writeError(ctx, a.Stderr, human, &csic.ValidationError{Message: "invalid --limit: must be a base-10 integer between 0 and 100"})
 	}
 	visited := visitedFlags(fs)
 
@@ -443,23 +450,23 @@ func (a *App) runHarvest(ctx context.Context, args []string) int {
 		Limit:                  limit,
 	}
 	if _, err := csic.ValidateHarvestOptions(opts); err != nil {
-		return writeError(a.Stderr, human, err)
+		return writeError(ctx, a.Stderr, human, err)
 	}
 
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	res, err := a.Client.Harvest(reqCtx, opts)
 	if err != nil {
-		return writeError(a.Stderr, human, err)
+		return writeError(ctx, a.Stderr, human, err)
 	}
 	if human {
 		if err := renderHarvestHuman(ctx, a.Stdout, res); err != nil {
-			return writeError(a.Stderr, true, err)
+			return writeError(ctx, a.Stderr, true, err)
 		}
 		return ExitOK
 	}
 	if err := writeJSON(ctx, a.Stdout, res); err != nil {
-		return writeError(a.Stderr, false, err)
+		return writeError(ctx, a.Stderr, false, err)
 	}
 	return ExitOK
 }
@@ -505,11 +512,13 @@ func flagBaseName(tok string) string {
 }
 
 // parseFlags allows flags and positional arguments in any order, strictly enforces "--",
+// rejects repeated scalar flags so a later value cannot conceal an invalid earlier one,
 // rejects empty/whitespace values on every occurrence of nonEmptyFlags,
 // and rejects option-looking tokens after value-taking flags.
 func parseFlags(fs *flag.FlagSet, args []string, boolFlags, valFlags, nonEmptyFlags map[string]bool) ([]string, error) {
 	var flagArgs []string
 	var posArgs []string
+	seenScalar := make(map[string]bool)
 
 	for i := 0; i < len(args); i++ {
 		tok := args[i]
@@ -528,9 +537,15 @@ func parseFlags(fs *flag.FlagSet, args []string, boolFlags, valFlags, nonEmptyFl
 			namePart := tok[:eq]
 			valPart := tok[eq+1:]
 			if !boolFlags[namePart] && !valFlags[namePart] {
-				return nil, &csic.ValidationError{Message: fmt.Sprintf("unknown flag %q", namePart)}
+				return nil, &csic.ValidationError{Message: fmt.Sprintf("unknown flag %s", sanitizeFlagName(namePart))}
 			}
 			base := flagBaseName(namePart)
+			if valFlags[namePart] {
+				if seenScalar[base] {
+					return nil, &csic.ValidationError{Message: fmt.Sprintf("flag --%s must not be specified more than once", base)}
+				}
+				seenScalar[base] = true
+			}
 			if nonEmptyFlags[base] && strings.TrimSpace(valPart) == "" {
 				return nil, &csic.ValidationError{Message: fmt.Sprintf("--%s must not be empty", base)}
 			}
@@ -542,14 +557,18 @@ func parseFlags(fs *flag.FlagSet, args []string, boolFlags, valFlags, nonEmptyFl
 			continue
 		}
 		if valFlags[tok] {
+			base := flagBaseName(tok)
+			if seenScalar[base] {
+				return nil, &csic.ValidationError{Message: fmt.Sprintf("flag --%s must not be specified more than once", base)}
+			}
+			seenScalar[base] = true
 			if i+1 >= len(args) {
 				return nil, &csic.ValidationError{Message: fmt.Sprintf("flag %s requires a value", tok)}
 			}
 			next := args[i+1]
 			if next == "--" || (strings.HasPrefix(next, "-") && next != "-") {
-				return nil, &csic.ValidationError{Message: fmt.Sprintf("flag %s requires a value (got option %q; pass %s=%s for a literal leading dash)", tok, next, tok, next)}
+				return nil, &csic.ValidationError{Message: fmt.Sprintf("flag %s requires a value (pass %s=<value> for a literal leading dash)", tok, tok)}
 			}
-			base := flagBaseName(tok)
 			if nonEmptyFlags[base] && strings.TrimSpace(next) == "" {
 				return nil, &csic.ValidationError{Message: fmt.Sprintf("--%s must not be empty", base)}
 			}
@@ -557,14 +576,22 @@ func parseFlags(fs *flag.FlagSet, args []string, boolFlags, valFlags, nonEmptyFl
 			i++
 			continue
 		}
-		return nil, &csic.ValidationError{Message: fmt.Sprintf("unknown flag %q", tok)}
+		return nil, &csic.ValidationError{Message: fmt.Sprintf("unknown flag %s", sanitizeFlagName(tok))}
 	}
 
 	if err := fs.Parse(flagArgs); err != nil {
-		return nil, &csic.ValidationError{Message: err.Error()}
+		return nil, &csic.ValidationError{Message: "invalid flag value"}
 	}
 	posArgs = append(posArgs, fs.Args()...)
 	return posArgs, nil
+}
+
+func sanitizeFlagName(tok string) string {
+	s := sanitizeText(tok)
+	if len(s) > 40 {
+		s = s[:40] + "..."
+	}
+	return s
 }
 
 func writeUsage(ctx context.Context, w io.Writer) error {
@@ -601,7 +628,7 @@ func commandHelpText(cmd string) (string, bool) {
 	case "search":
 		return "Usage: digital-csic search <query> [--start 1] [--limit 10] [--human] [--timeout 25s]\n" +
 			"Queries Digital.CSIC's public OpenSearch Atom endpoint (/open-search/).\n" +
-			"Note: Digital.CSIC OpenSearch uses 1-based start indexing and returns up to rpp-1 entries; the CLI requests rpp=limit+1 (capped at 100) and reports requested_limit, requested_rpp, and returned transparently.\n", true
+			"Note: Logical start=1 maps to wire start=0 so the first match is not dropped; subsequent start values (>1) are forwarded directly. Digital.CSIC OpenSearch may return short or overlapping pages; start, wire_start, start_index, requested_limit, requested_rpp, upstream_count, and returned are reported separately without auto-crawling.\n", true
 	case "record":
 		return "Usage: digital-csic record <id> [--format oai_dc|datacite] [--human] [--timeout 25s]\n" +
 			"Retrieves one item via OAI-PMH GetRecord (/dspace-oai/request). Accepts 10261/<id>, http(s)://hdl.handle.net/10261/<id>, https://digital.csic.es/handle/10261/<id>, or oai:digital.csic.es:10261/<id>.\n", true
@@ -610,10 +637,10 @@ func commandHelpText(cmd string) (string, bool) {
 			"Fetches Digital.CSIC's site-wide recent submissions RSS 2.0 feed (/feed/rss_2.0/site). Pass --limit 0 for all items in the feed.\n", true
 	case "sets":
 		return "Usage: digital-csic sets [--resumption-token <token>] [--search <q>] [--human] [--timeout 25s]\n" +
-			"Lists one page of CSIC communities/institutes/collections via OAI-PMH ListSets. Never auto-paginates (respects Crawl-delay: 3); pass next_resumption_token for subsequent pages.\n", true
+			"Lists one page of CSIC communities/institutes/collections via OAI-PMH ListSets without auto-pagination; pass next_resumption_token for subsequent pages.\n", true
 	case "harvest":
 		return "Usage: digital-csic harvest [--format oai_dc|datacite] [--set <setSpec>] [--from YYYY-MM-DD] [--until YYYY-MM-DD] [--resumption-token <token>] [--limit 0] [--human] [--timeout 25s]\n" +
-			"Harvests one bounded OAI-PMH ListRecords page without auto-pagination. Per OAI-PMH 2.0, --resumption-token is exclusive and cannot be combined with --format, --set, --from, or --until.\n", true
+			"Harvests one bounded OAI-PMH ListRecords page (up to 100 records) without auto-pagination. Per OAI-PMH 2.0, --resumption-token is exclusive and cannot be combined with --format, --set, --from, or --until.\n", true
 	case "mcp":
 		return "Usage: digital-csic mcp\nRun the strictly read-only JSON-RPC 2.0 MCP server over stdin/stdout.\n", true
 	case "version":
